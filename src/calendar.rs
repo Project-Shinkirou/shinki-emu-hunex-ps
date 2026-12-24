@@ -1,11 +1,8 @@
 //! ULJM-05889 EVCL (action 9, 0x5d56c..0x5df38).
-use crate::{Catalog, images, invalid};
+use crate::{Catalog, allpac::AllpacArchive, images, invalid};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::{composite::Raster, gim::Surface};
-use std::{
-    fs::File,
-    io::{self, Read},
-};
+use std::io;
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 270;
@@ -44,7 +41,7 @@ fn raster(image: &Surface) -> io::Result<Raster<'_>> {
 impl Calendar {
     pub fn new(
         catalog: &Catalog,
-        archive: &mut File,
+        archive: &mut AllpacArchive,
         [date, weekday, previous, previous_weekday]: [i16; 4],
     ) -> io::Result<Self> {
         let new = fields(date, weekday)?;
@@ -57,20 +54,16 @@ impl Calendar {
             }
         }
 
-        let mut load = |name: &[u8], data: &mut Vec<u8>| -> io::Result<()> {
-            let member = catalog
+        let mut load = |name: &[u8]| -> io::Result<Vec<u8>> {
+            let ordinal = catalog
                 .lookup_05889(name)
-                .and_then(|i| catalog.all.get(i))
-                .filter(|m| m.length <= 16 << 20)
-                .ok_or_else(|| invalid("missing or oversized EVCL resource"))?;
-            data.resize(member.length as usize, 0);
-            member.reader(archive)?.read_exact(data)
+                .ok_or_else(|| invalid("missing EVCL resource"))?;
+            archive.read_member(catalog, ordinal, 16 << 20)
         };
-        let mut data = Vec::new();
-        load(b"DISP_PARTS.MRG", &mut data)?;
+        let data = load(b"DISP_PARTS.MRG")?;
         let display = Mzp::new(&data).map_err(|_| invalid("invalid DISP_PARTS"))?;
         let frame = part(&display, 28, (480, 272))?;
-        load(b"CALENDER_PARTS.MRG", &mut data)?;
+        let data = load(b"CALENDER_PARTS.MRG")?;
         let parts = Mzp::new(&data).map_err(|_| invalid("invalid CALENDER_PARTS"))?;
         Ok(Self {
             frame,

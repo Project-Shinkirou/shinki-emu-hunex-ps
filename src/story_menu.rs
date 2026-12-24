@@ -1,6 +1,7 @@
 //! Story overlay. The session supplies the unmodified story frame and the active font.
 use crate::{
     Catalog,
+    allpac::AllpacArchive,
     confirmation::Prompt,
     font::{Glyph, Metrics},
     images, invalid,
@@ -9,10 +10,7 @@ use crate::{
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::{composite::Raster, gim::Surface};
 use shinki_emu_formats::psp::Pad;
-use std::{
-    fs::File,
-    io::{self, Read},
-};
+use std::io;
 
 const WIDTH: usize = 480;
 const NO_DATA: &[u8] = b"\x82\x6d\x82\x6e\x81\x40\x82\x63\x82\x60\x82\x73\x82\x60";
@@ -39,20 +37,13 @@ pub struct StoryMenu {
 }
 
 impl StoryMenu {
-    pub fn new(catalog: &Catalog, archive: &mut File) -> io::Result<Self> {
-        let member = |name: &[u8]| {
+    pub fn new(catalog: &Catalog, archive: &mut AllpacArchive) -> io::Result<Self> {
+        let ordinal = |name: &[u8]| {
             catalog
                 .lookup_05889(name)
-                .and_then(|n| catalog.all.get(n))
-                .filter(|m| m.length <= 16 << 20)
-                .ok_or_else(|| invalid("missing or oversized story menu resource"))
+                .ok_or_else(|| invalid("missing story menu resource"))
         };
-        let mut atlas = |name: &[u8]| -> io::Result<Vec<u8>> {
-            let m = member(name)?;
-            let mut data = vec![0; m.length as usize];
-            m.reader(archive)?.read_exact(&mut data)?;
-            Ok(data)
-        };
+        let mut atlas = |name: &[u8]| archive.read_member(catalog, ordinal(name)?, 16 << 20);
         let part = |data: &[u8], i, w, h| {
             let parts = Mzp::new(data).map_err(|_| invalid("invalid menu atlas"))?;
             let image = images::decode(parts.get(i).ok_or_else(|| invalid("missing menu part"))?)?;
@@ -81,7 +72,7 @@ impl StoryMenu {
             ]
         };
         let display = atlas(b"DISP_PARTS.MRG")?;
-        let mut image = |name: &[u8]| images::read_image(archive, member(name)?);
+        let mut image = |name: &[u8]| images::read_allpac_image(archive, catalog, ordinal(name)?);
         Ok(Self {
             controller: Controller::story(),
             menu,

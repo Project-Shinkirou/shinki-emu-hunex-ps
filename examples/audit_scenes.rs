@@ -1,10 +1,14 @@
-//! Static ULJM-05889 audit. Only reads plaintext resources; no VM execution.
-use shinki_emu_hunex_ps::{Catalog, scene, script};
+//! Static ULJM-05889 audit. Supports plaintext or encrypted ALLPAC.MRG; no VM execution.
+use shinki_emu_hunex_ps::{
+    Catalog,
+    allpac::{AllpacArchive, AllpacCipher},
+    scene, script,
+};
 use knife_core::format::mzp::Mzp;
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    fs,
+    io,
     path::PathBuf,
 };
 
@@ -18,27 +22,22 @@ fn main() -> io::Result<()> {
         .map(PathBuf::from)
         .collect::<Vec<_>>()
         .try_into()
-        .map_err(|_| invalid("expected USRDIR, plaintext ALLPAC.MRG and matching ELF"))?;
+        .map_err(|_| invalid("expected USRDIR, ALLPAC.MRG and matching ELF"))?;
     let catalog = Catalog::open(&root)?;
-    let mut file = File::open(archive)?;
-    let mut exe = File::open(elf)?;
-    let mut table = [0; 640];
-    exe.seek(SeekFrom::Start(0x247f98))?;
-    exe.read_exact(&mut table)?;
-    let ids = script::script_ids(&table)?;
+    let elf_bytes = fs::read(&elf)?;
+    let table = elf_bytes
+        .get(0x247f98..0x247f98 + 640)
+        .ok_or_else(|| invalid("short ELF script table"))?;
+    let ids = script::script_ids(table)?;
     if ids.len() != 55 {
         return Err(invalid("unexpected scene count"));
     }
+    let cipher = AllpacCipher::from_uljm05889_elf(&elf_bytes)?;
+    let mut file = AllpacArchive::open_with_cipher(&root, &archive, &catalog, cipher)?;
     let adr = catalog
         .lookup_05889(b"scr_adr.mrg")
         .ok_or_else(|| invalid("missing label table"))?;
-    let member = catalog
-        .all
-        .get(adr)
-        .ok_or_else(|| invalid("missing label member"))?;
-    let mut data =
-        vec![0; usize::try_from(member.length).map_err(|_| invalid("oversized label table"))?];
-    member.reader(&mut file)?.read_exact(&mut data)?;
+    let data = file.read_member(&catalog, adr, 16 << 20)?;
     let labels = Mzp::new(&data).map_err(|_| invalid("invalid label archive"))?;
     let mut totals = BTreeMap::<[u8; 4], u32>::new();
     let (mut records, mut bytes, mut edges, mut failures) = (0u64, 0usize, 0usize, 0usize);
@@ -48,11 +47,8 @@ fn main() -> io::Result<()> {
             .script_member(&ids, id)
             .filter(|&n| n == 22 + i)
             .ok_or_else(|| invalid("inconsistent scene mapping"))?;
-        let member = catalog
-            .all
-            .get(ordinal)
-            .ok_or_else(|| invalid("missing scene member"))?;
-        scenes.push(scene::read_scene(member, &mut file)?);
+        let raw = file.read_member(&catalog, ordinal, 16 << 20)?;
+        scenes.push(scene::decode_scene(&raw)?);
     }
     for (i, (&id, s)) in ids.iter().zip(&scenes).enumerate() {
         let report = script::inventory(s).map_err(|e| invalid(&format!("script={id}: {e}")))?;

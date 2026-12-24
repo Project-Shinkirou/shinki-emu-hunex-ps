@@ -1,4 +1,5 @@
 use crate::{
+    allpac::AllpacArchive,
     game::{Game, IDS},
     images::Images,
     invalid,
@@ -12,7 +13,6 @@ use crate::{
 use shinki_emu_formats::psp::{Button, Pad};
 use shinki_emu_sdk::host_audio::HostAudioSink;
 use std::{
-    fs::File,
     io,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
@@ -68,7 +68,7 @@ pub struct Player<'a> {
     game: &'a Game,
     images: Images<'a>,
     scripts: Vec<Script<'a>>,
-    archive: File,
+    archive: AllpacArchive,
     title: Title,
     splash: Option<(usize, u16, Vec<u8>)>,
     menu: crate::story_menu::StoryMenu,

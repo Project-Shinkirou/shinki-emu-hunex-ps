@@ -1,9 +1,8 @@
-use crate::{Catalog, images::Images, invalid, scene, script};
+use crate::{Catalog, allpac::AllpacArchive, images::Images, invalid, scene, script};
 use knife_core::format::mzp::Mzp;
 use shinki_emu_formats::psp;
 use std::{
-    fs::File,
-    io::{self, Read},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -18,13 +17,21 @@ pub const IDS: [i16; 55] = [
 pub struct Game {
     pub root: PathBuf,
     pub catalog: Catalog,
-    pub archive: File,
+    pub archive: AllpacArchive,
     pub scenes: Vec<Vec<u8>>,
     pub labels: Vec<u8>,
     pub backgrounds: Vec<u8>,
 }
 impl Game {
     pub fn load(path: &Path, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        Self::load_with_key(path, None, cancelled)
+    }
+
+    pub fn load_with_key(
+        path: &Path,
+        key_file: Option<&Path>,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
         let root = psp::usrdir(path, |p| {
             p.join("allpac.hed").is_file() && p.join("parts.hed").is_file()
         })
@@ -37,7 +44,13 @@ impl Game {
                 .ok_or_else(|| invalid("missing game root"))?
                 .join("INSDIR");
         }
-        let mut archive = File::open(install.join("ALLPAC.MRG"))?;
+        let mut archive = AllpacArchive::open(
+            path,
+            &root,
+            &install.join("ALLPAC.MRG"),
+            &catalog,
+            key_file,
+        )?;
         let get = |name: &[u8]| {
             catalog
                 .lookup_05889(name)
@@ -49,10 +62,7 @@ impl Game {
         if nam + 1 != adr || adr + 1 != top || catalog.all[adr].length > 1 << 20 {
             return Err(invalid("unexpected SCR layout"));
         }
-        let mut labels = vec![0; catalog.all[adr].length as usize];
-        catalog.all[adr]
-            .reader(&mut archive)?
-            .read_exact(&mut labels)?;
+        let labels = archive.read_member(&catalog, adr, 1 << 20)?;
         let table = Mzp::new(&labels).map_err(|_| invalid("invalid SCR_ADR.MRG"))?;
         if table.len() != 43 {
             return Err(invalid("unsupported label directory"));
@@ -67,7 +77,8 @@ impl Game {
             if catalog.script_member(&IDS, id) != Some(ordinal) {
                 return Err(invalid("inconsistent scene index"));
             }
-            let bytes = scene::read_scene(&catalog.all[ordinal], &mut archive)?;
+            let raw = archive.read_member(&catalog, ordinal, 16 << 20)?;
+            let bytes = scene::decode_scene(&raw)?;
             total += bytes.len();
             if total > 64 << 20 {
                 return Err(invalid("oversized scene set"));

@@ -2,15 +2,22 @@
 
 **兼容性：`playable`（可玩）** · ULJM-05889 日版 1.00 · Windows x64
 
-ShinkiEMU ABI v4 原生 PSP 核心。静态审计通过，六条代表路线已在不同开发构建中走到片尾并返回标题。此评级不代表完整验收。需要自备明文资源；仓库不提供游戏、脚本、存档、密钥或资源解密工具。
+ShinkiEMU ABI v4 原生 PSP 核心。静态审计通过，六条代表路线已在不同开发构建中走到片尾并返回标题。此评级不代表完整验收。支持直接读取原版加密 `ALLPAC.MRG`（配合用户本地 `key.toml` 与 `spcode.dat` / `allpac.cpk` 按需内存解密并校验 HMAC-SHA1）以及明文 `ALLPAC.MRG`；仓库不内置任何商业游戏素材、密钥或 S-box 数据。
 
 **尚不支持原版存档读写。** 选槽界面可用于检查菜单和取消行为，不能保存进度。设置、额外内容、部分素材和演出、全路线对照及重启解锁仍未验收。请勿用日常存档目录测试。
 
 ## 本地运行
 
-使用 Rust 2024、Windows MSVC x64、Python 3.11+ 和支持 ATRAC3plus、H.264 的 FFmpeg。运行时资源目录为包含 `allpac.hed`、`parts.hed` 等文件的 `USRDIR`，`INSDIR/ALLPAC.MRG` 放在同级，或按 Manager 扁平导入布局放在资源根下。只读明文资源，运行时不需要 ELF。
+使用 Rust 2024、Windows MSVC x64、Python 3.11+ 和支持 ATRAC3plus、H.264 的 FFmpeg。运行时资源目录为包含 `allpac.hed`、`parts.hed` 等文件的 `USRDIR`，`INSDIR/ALLPAC.MRG` 放在同级，或按 Manager 扁平导入布局放在资源根下。
+
+- **读取原版加密 `ALLPAC.MRG`**：使用本仓库自带的提取工具从自备同版明文 ELF 生成私有 `key.toml`，将其放到游戏目录根或 `USRDIR` 下（或在 Manager 核心设置中通过 `key_file` 选择），核心运行时按需内存解密并通过 `allpac.cpk` 校验完整性，不改写原始文件。
+- **读取明文 `ALLPAC.MRG`**：自动识别明文头部，无需提供 `key.toml`。
 
 ```powershell
+# 1. 从自备同版明文 ELF 提取本地私有 key.toml（不上传）
+cargo run --locked --release -- extract-key <ULJM05889_ELF> <game>/key.toml
+
+# 2. 运行测试与构建核心
 cargo test --locked
 cargo build --locked --release --lib --features dynamic-plugin-export
 $env:SHINKI_EMU_FFMPEG = (Get-Command ffmpeg.exe).Source
@@ -39,9 +46,9 @@ cargo run --locked --release --example audit_vm -- $usrdir
 | 原生无头实测 | 不同开发构建中，六组代表输入均播出片尾并返回标题；未验证冷启动解锁和双向存档 |
 | 宿主交互 | 实测指针撤销、暂停恢复、手柄、按键、帧节拍、菜单命令、取消及关闭 |
 
-## 生产包
+## 生产包与 CI
 
-`.shinki/core-ci.py` 生成锁定 Windows 独立构建的 `cargo.jsonl`。使用同版 CoreKit `tools/core-ci` 的闭包和校验工具，解析许可时传 `--about-config .shinki/about.toml`。FFmpeg 是外部运行时依赖，不随包分发。未发布正式版本。
+仓库已接入 ShinkiEMU CoreKit（`d6606c3`）标准工作流 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，通过 `.shinki/core-ci.py`、`shinki-emu-core-closure`（`--about-config .shinki/about.toml`）、`stage_core.py`、`verify_core_asset.py` 与 `core-publish.yml` 构建并发布 Windows x64 独立核心包。FFmpeg 是外部运行时依赖，不随包分发。
 
 ## 许可
 

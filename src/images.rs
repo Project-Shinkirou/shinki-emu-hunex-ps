@@ -1,5 +1,5 @@
 //! ULJM-05889 full-size ALLPAC images. Later NAM duplicates include thumbnails.
-use crate::{Catalog, Member, invalid, names::NameIndex};
+use crate::{Catalog, Member, allpac::AllpacArchive, invalid, names::NameIndex};
 use knife_core::format::{mzp::Mzp, mzx};
 use roukaku_legacy_media::gim::{Surface, indexed};
 use std::{
@@ -50,8 +50,8 @@ impl<'a> Images<'a> {
             .ok_or_else(|| invalid("unknown background ID"))
     }
 
-    pub fn background(&self, file: &mut File, id: i16) -> io::Result<Surface> {
-        read_image(file, &self.catalog.all[self.background_member(id)?])
+    pub fn background(&self, archive: &mut AllpacArchive, id: i16) -> io::Result<Surface> {
+        read_allpac_image(archive, self.catalog, self.background_member(id)?)
     }
 
     fn find(&self, range: &Range<usize>, key: &[u8]) -> Option<usize> {
@@ -114,12 +114,12 @@ impl<'a> Images<'a> {
         Ok((body, foreground))
     }
 
-    pub fn stand(&self, file: &mut File, name: &[u8]) -> io::Result<Stand> {
+    pub fn stand(&self, archive: &mut AllpacArchive, name: &[u8]) -> io::Result<Stand> {
         let (body, foreground) = self.stand_members(name)?;
         let body = body
-            .map(|i| read_image(file, &self.catalog.all[i]))
+            .map(|i| read_allpac_image(archive, self.catalog, i))
             .transpose()?;
-        let foreground = read_image(file, &self.catalog.all[foreground])?;
+        let foreground = read_allpac_image(archive, self.catalog, foreground)?;
         if body
             .as_ref()
             .is_some_and(|b| foreground.width > b.width || foreground.height > b.height)
@@ -148,6 +148,15 @@ pub fn read_image(file: &mut File, member: &Member) -> io::Result<Surface> {
     }
     let mut data = vec![0; member.length as usize];
     member.reader(file)?.read_exact(&mut data)?;
+    decode(&data)
+}
+
+pub fn read_allpac_image(
+    archive: &mut AllpacArchive,
+    catalog: &Catalog,
+    ordinal: usize,
+) -> io::Result<Surface> {
+    let data = archive.read_member(catalog, ordinal, 4 << 20)?;
     decode(&data)
 }
 

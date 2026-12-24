@@ -13,6 +13,7 @@ mod sound;
 mod story_menu;
 mod title;
 
+pub mod allpac;
 pub mod banks;
 pub mod confirmation;
 pub mod font;

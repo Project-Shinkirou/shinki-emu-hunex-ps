@@ -1,23 +1,106 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::{game::Game, session};
+use crate::{allpac::AllpacSpec, game::Game, session};
 use session::{Command, Session};
 use shinki_emu_abi as abi;
 use shinki_emu_sdk::host_audio::HostAudioSink;
 use shinki_emu_sdk::native::NativeFailure as Failure;
+use shinki_emu_sdk::runtime::ConfigValue;
 use std::sync::Arc;
 use std::{
     ffi::c_void,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
 };
 
 const FORMAT: abi::Bytes = abi::Bytes::from_static(b"psp-umd");
 const PLUGIN_ID: abi::Bytes = abi::Bytes::from_static(b"shinki.emu.hunex-ps");
+const KEY_FILE_FIELD: &str = "key_file";
 const PATH_LIMIT: usize = 32_768;
 const INPUT_LIMIT: usize = 256;
+
+const KEY_EXTENSIONS: [abi::Bytes; 1] = [abi::Bytes::from_static(b"toml")];
+static PATH_FIELDS: [abi::ConfigPathFieldV1; 1] = [abi::ConfigPathFieldV1 {
+    field_id: abi::Bytes::from_static(KEY_FILE_FIELD.as_bytes()),
+    filter_label: abi::Bytes::from_static(b"HuneX PS key.toml"),
+    extensions: KEY_EXTENSIONS.as_ptr(),
+    extension_count: KEY_EXTENSIONS.len(),
+    validate: Some(validate_key_path),
+}];
+static CONFIG_PATHS: abi::ConfigPathsV1 = abi::ConfigPathsV1 {
+    header: abi::ConfigPathsV1::HEADER,
+    fields: PATH_FIELDS.as_ptr(),
+    count: PATH_FIELDS.len(),
+};
+struct ConfigFields([abi::ConfigField; 1]);
+// SAFETY: all fields reference static immutable memory for the library lifetime.
+unsafe impl Sync for ConfigFields {}
+
+static CONFIG_FIELDS: ConfigFields = ConfigFields([abi::ConfigField {
+    id: abi::Bytes::from_static(KEY_FILE_FIELD.as_bytes()),
+    label: abi::Bytes::from_static("密钥文件（key.toml）".as_bytes()),
+    group: abi::Bytes::from_static("文件".as_bytes()),
+    default_value: abi::ConfigValue {
+        kind: abi::VALUE_STRING,
+        reserved: 0,
+        integer: 0,
+        number: 0.0,
+        text: abi::Bytes::EMPTY,
+    },
+    integer_min: 0,
+    integer_max: 0,
+    number_min: 0.0,
+    number_max: 0.0,
+    max_bytes: 1024,
+    flags: abi::CONFIG_FLAG_FILE_PATH | abi::CONFIG_FLAG_GAME_RELATIVE,
+    choices: ptr::null(),
+    choice_count: 0,
+    description: abi::Bytes::from_static(
+        "解密加密 ALLPAC.MRG 所需的私有 key.toml；留空时自动读取游戏目录内 key.toml，明文目录无需提供。".as_bytes(),
+    ),
+    choice_labels: ptr::null(),
+    step: 0.0,
+    unit: abi::Bytes::EMPTY,
+}]);
+
+unsafe extern "C" fn validate_key_path(
+    path: abi::Bytes,
+    error: *mut abi::Error,
+) -> abi::Status {
+    boundary(error, || {
+        let path = unsafe { path.text(abi::MAX_CONFIG_PATH_BYTES) }.map_err(invalid)?;
+        let path = Path::new(path);
+        if !path.is_absolute() {
+            return Err(invalid(abi::INVALID_ARGUMENT));
+        }
+        AllpacSpec::from_key_file(path)
+            .map(drop)
+            .map_err(|_| Failure::new(abi::INVALID_ARGUMENT, "HUNEX_KEY_FILE", "invalid HuneX PS key.toml"))
+    })
+}
+
+fn descriptor() -> abi::Descriptor {
+    abi::Descriptor {
+        header: abi::Header::of::<abi::Descriptor>(),
+        family_id: abi::Bytes::from_static(b"hunex-ps"),
+        plugin_id: PLUGIN_ID,
+        version: abi::Bytes::from_static(
+            option_env!("SHINKI_EMU_PRODUCT_VERSION")
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .as_bytes(),
+        ),
+        behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1)),
+        formats: &FORMAT,
+        format_count: 1,
+        configuration: CONFIG_FIELDS.0.as_ptr(),
+        configuration_count: CONFIG_FIELDS.0.len(),
+        display_name: abi::Bytes::from_static(b"HuneX PS"),
+        family_name: abi::Bytes::from_static(b"PSP"),
+        render: abi::RenderExtentSupport::default(),
+    }
+}
 
 static API: abi::CoreApi = abi::CoreApi {
     header: abi::Header::of::<abi::CoreApi>(),
@@ -107,30 +190,21 @@ unsafe extern "C" fn describe(output: *mut abi::Descriptor, error: *mut abi::Err
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         unsafe {
-            output.write(abi::Descriptor {
-                header: abi::Header::of::<abi::Descriptor>(),
-                family_id: abi::Bytes::from_static(b"hunex-ps"),
-                plugin_id: PLUGIN_ID,
-                version: abi::Bytes::from_static(option_env!("SHINKI_EMU_PRODUCT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).as_bytes()),
-                behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1)),
-                formats: &FORMAT,
-                format_count: 1,
-                configuration: ptr::null(),
-                configuration_count: 0,
-                display_name: abi::Bytes::from_static(b"HuneX PS"),
-                family_name: abi::Bytes::from_static(b"PSP"),
-                render: abi::RenderExtentSupport::default(),
-            });
+            output.write(descriptor());
         }
         Ok(())
     })
 }
 
-fn load_game(path: &Path, cancelled: impl Fn() -> bool) -> Result<Game, Failure> {
+fn load_game(
+    path: &Path,
+    key_file: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> Result<Game, Failure> {
     if path.as_os_str().is_empty() {
         return Err(invalid(abi::INVALID_ARGUMENT));
     }
-    Game::load(path, cancelled).map_err(|e| match e.kind() {
+    Game::load_with_key(path, key_file, cancelled).map_err(|e| match e.kind() {
         io::ErrorKind::Interrupted => invalid(abi::CANCELLED),
         io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::Unsupported => {
             Failure::new(abi::NO_MATCH, "", "")
@@ -149,7 +223,7 @@ unsafe extern "C" fn probe(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        load_game(path, || false)?;
+        load_game(path, None, || false)?;
         let game_id = abi::Bytes::from_static(b"ULJM05889");
         unsafe {
             output.write(abi::ProbeResult {
@@ -179,15 +253,25 @@ unsafe extern "C" fn open(
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
             || request.session_epoch == 0
-            || request.configuration_count != 0
             || request.render_extent != abi::Extent::default()
         {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
+        let entries = unsafe { shinki_emu_sdk::native::config_entries(descriptor(), request) }
+            .map_err(invalid)?;
+        let mut key_file: Option<PathBuf> = None;
+        for entry in entries {
+            if entry.id == KEY_FILE_FIELD
+                && let ConfigValue::String(text) = entry.value
+                && !text.is_empty()
+            {
+                key_file = Some(PathBuf::from(text));
+            }
+        }
         let path = Path::new(unsafe { request.game_path.text(PATH_LIMIT) }.map_err(invalid)?);
         let services = Session::services(request.session_epoch, request.host.cancellation);
         session::check_cancelled(&services)?;
-        let game = load_game(path, || services.is_cancelled())?;
+        let game = load_game(path, key_file.as_deref(), || services.is_cancelled())?;
         session::check_cancelled(&services)?;
         let surface = session::surface();
         let audio = unsafe { HostAudioSink::from_request(request) }
@@ -404,6 +488,7 @@ unsafe extern "C" fn resolve_v1(
         return abi::OK;
     }
     let table: *const c_void = match unsafe { name.as_slice(128) }.unwrap_or_default() {
+        abi::CONFIG_PATHS_EXTENSION => ptr::from_ref(&CONFIG_PATHS).cast(),
         abi::FRAME_PACING_EXTENSION => ptr::from_ref(&PACING).cast(),
         b"shinki.emu.gamepad" => ptr::from_ref(&GAMEPAD).cast(),
         abi::INPUT_POINTER_CANCEL_EXTENSION => ptr::from_ref(&POINTER).cast(),
@@ -437,6 +522,14 @@ fn negotiated_marker_headers_and_rejection() {
             abi::OK
         );
         assert!((*ptr.cast::<abi::Header>()).accepts::<abi::Header>());
+        assert_eq!(
+            extension(abi::Bytes::new(abi::CONFIG_PATHS_EXTENSION), 1, &mut ptr),
+            abi::OK
+        );
+        let header = (*ptr.cast::<abi::ConfigPathsV1>()).header;
+        assert_eq!(header.size, abi::ConfigPathsV1::HEADER.size);
+        assert_eq!(header.version, abi::ConfigPathsV1::HEADER.version);
+        assert!(abi::validate_config(&CONFIG_FIELDS.0, &[]).is_ok());
         assert_eq!(
             extension(abi::Bytes::from_static(b"shinki.emu.unknown"), 1, &mut ptr),
             abi::UNSUPPORTED

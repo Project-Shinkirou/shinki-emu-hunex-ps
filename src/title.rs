@@ -1,5 +1,5 @@
 //! ULJM-05889 startup, title prompt and clean-profile menu.
-use crate::{Catalog, Member, images, invalid};
+use crate::{Catalog, allpac::AllpacArchive, images, invalid};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::gim::Surface;
 use std::{
@@ -21,24 +21,18 @@ pub struct Title {
 }
 
 impl Title {
-    pub fn new(catalog: &Catalog, archive: &mut File) -> io::Result<Self> {
-        let member = |name: &[u8]| -> io::Result<&Member> {
+    pub fn new(catalog: &Catalog, archive: &mut AllpacArchive) -> io::Result<Self> {
+        let ordinal = |name: &[u8]| -> io::Result<usize> {
             catalog
                 .lookup_05889(name)
-                .and_then(|i| catalog.all.get(i))
                 .ok_or_else(|| invalid("missing title resource"))
         };
-        let bg = images::read_image(archive, member(b"TITLE_BG0.MZP")?)?;
-        let cursor = images::read_image(archive, member(b"ACURSOR02.MZP")?)?;
+        let bg = images::read_allpac_image(archive, catalog, ordinal(b"TITLE_BG0.MZP")?)?;
+        let cursor = images::read_allpac_image(archive, catalog, ordinal(b"ACURSOR02.MZP")?)?;
         if (bg.width, bg.height) != (WIDTH, 272) || (cursor.width, cursor.height) != (20, 28) {
             return Err(invalid("unexpected title background or pointer size"));
         }
-        let source = member(b"TITLE_PARTS.MRG")?;
-        if source.length > 4 << 20 {
-            return Err(invalid("oversized TITLE_PARTS.MRG"));
-        }
-        let mut bytes = vec![0; source.length as usize];
-        source.reader(archive)?.read_exact(&mut bytes)?;
+        let bytes = archive.read_member(catalog, ordinal(b"TITLE_PARTS.MRG")?, 4 << 20)?;
         let parts = Mzp::new(&bytes).map_err(|_| invalid("invalid TITLE_PARTS.MRG"))?;
         let part = |i, width, height| {
             let image = images::decode(parts.get(i).ok_or_else(|| invalid("missing title part"))?)?;

@@ -1,6 +1,7 @@
 //! ULJM-05889 story viewport and DISP_PARTS overlays.
 use crate::{
     Catalog,
+    allpac::AllpacArchive,
     font::{self, Glyph, Metrics},
     images::{self, Images},
     invalid,
@@ -9,11 +10,7 @@ use crate::{
 };
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::{composite::Raster, gim::Surface};
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-};
+use std::{io, path::Path};
 
 const WIDTH: usize = 480;
 const HEIGHT: usize = 270;
@@ -42,14 +39,11 @@ struct Artwork {
 }
 
 impl Artwork {
-    fn load(catalog: &Catalog, archive: &mut File) -> io::Result<Self> {
-        let member = catalog
+    fn load(catalog: &Catalog, archive: &mut AllpacArchive) -> io::Result<Self> {
+        let ordinal = catalog
             .lookup_05889(b"DISP_PARTS.MRG")
-            .and_then(|i| catalog.all.get(i))
-            .filter(|m| m.length <= 16 << 20)
-            .ok_or_else(|| invalid("missing or oversized DISP_PARTS"))?;
-        let mut data = vec![0; member.length as usize];
-        member.reader(archive)?.read_exact(&mut data)?;
+            .ok_or_else(|| invalid("missing DISP_PARTS"))?;
+        let data = archive.read_member(catalog, ordinal, 16 << 20)?;
         let atlas = Mzp::new(&data).map_err(|_| invalid("invalid DISP_PARTS"))?;
         let load = |i| {
             images::decode(
@@ -121,7 +115,7 @@ impl Renderer {
     pub fn draw(
         &mut self,
         catalog: &Catalog,
-        archive: &mut File,
+        archive: &mut AllpacArchive,
         background: i16,
         stage: &Stage,
         speaker: &[u8],
@@ -243,7 +237,7 @@ impl Renderer {
 
 fn compose(
     catalog: &Catalog,
-    archive: &mut File,
+    archive: &mut AllpacArchive,
     background: i16,
     stage: &Stage,
     cell: usize,
