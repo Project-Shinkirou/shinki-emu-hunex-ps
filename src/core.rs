@@ -109,7 +109,7 @@ unsafe extern "C" fn describe(output: *mut abi::Descriptor, error: *mut abi::Err
         unsafe {
             output.write(abi::Descriptor {
                 header: abi::Header::of::<abi::Descriptor>(),
-                family_id: abi::Bytes::from_static(b"psp"),
+                family_id: abi::Bytes::from_static(b"hunex-ps"),
                 plugin_id: PLUGIN_ID,
                 version: abi::Bytes::from_static(option_env!("SHINKI_EMU_PRODUCT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")).as_bytes()),
                 behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1)),
