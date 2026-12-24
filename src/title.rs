@@ -1,4 +1,4 @@
-//! ULJM-05889 title after START, before gallery unlock.
+//! ULJM-05889 startup, title prompt and clean-profile menu.
 use crate::{Catalog, Member, images, invalid};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::gim::Surface;
@@ -14,6 +14,8 @@ const ROWS: [usize; 5] = [0, 1, 2, 4, 5];
 
 pub struct Title {
     background: Vec<u8>,
+    prompt: Vec<u8>,
+    start: Surface,
     menu: Surface,
     cursor: Surface,
 }
@@ -59,11 +61,69 @@ impl Title {
             overlay(part(7 + i, 8, 272)?, 448 + 6 * i);
         }
         overlay(part(6, 480, 272)?, 0);
+        let mut prompt = background.clone();
+        for (index, w, h, x, y) in [(1, 304, 107, -17, 168), (3, 256, 28, 231, -5)] {
+            let image = part(index, w, h)?;
+            roukaku_legacy_media::composite::Raster::new(&image.pixels, w, h)
+                .ok_or_else(|| invalid("invalid title artwork"))?
+                .modulated_region(
+                    &mut prompt,
+                    WIDTH,
+                    (x, y),
+                    [0, 0, w, h],
+                    [255; 4],
+                );
+        }
         Ok(Self {
             background,
+            prompt,
+            start: part(2, 144, 22)?,
             menu: part(4, 648, 288)?,
             cursor,
         })
+    }
+
+    pub fn standby(&self, tick: u32) -> io::Result<Vec<u8>> {
+        let mut frame = self.prompt.clone();
+        let alpha = (tick % 120).abs_diff(60) * 255 / 60;
+        roukaku_legacy_media::composite::Raster::new(&self.start.pixels, 144, 22)
+            .ok_or_else(|| invalid("invalid start prompt"))?
+            .modulated_region(
+                &mut frame,
+                WIDTH,
+                (333, 120),
+                [0, 0, 144, 22],
+                [255, 255, 255, alpha as u8],
+            );
+        Ok(frame)
+    }
+
+    pub fn splash(catalog: &Catalog, root: &std::path::Path, index: usize) -> io::Result<Vec<u8>> {
+        let member = catalog
+            .parts
+            .get(index)
+            .filter(|m| m.length <= 4 << 20)
+            .ok_or_else(|| invalid("missing startup surface"))?;
+        let mut file = File::open(root.join("parts.mrg"))?;
+        let mut data = vec![0; member.length as usize];
+        member.reader(&mut file)?.read_exact(&mut data)?;
+        let mut surfaces = crate::parts::parts(&data)?;
+        let mut image = surfaces
+            .pop()
+            .filter(|s| s.width == 480 && s.height == 272)
+            .ok_or_else(|| invalid("invalid startup surface"))?;
+        image
+            .pixels
+            .copy_within(WIDTH * 4..(HEIGHT + 1) * WIDTH * 4, 0);
+        image.pixels.truncate(WIDTH * HEIGHT * 4);
+        for p in image.pixels.chunks_exact_mut(4) {
+            let a = u16::from(p[3].saturating_mul(2));
+            for v in &mut p[..3] {
+                *v = (255 - (255 - u16::from(*v)) * a / 255) as u8;
+            }
+            p[3] = 255;
+        }
+        Ok(image.pixels)
     }
 
     pub fn draw(&self, selected: usize) -> io::Result<Vec<u8>> {

@@ -21,11 +21,17 @@ use std::{
 #[derive(PartialEq, Eq, Default)]
 enum Screen {
     #[default]
+    Logo,
+    Splash,
+    Demo,
+    Standby(u32),
     Title,
     Running,
     Text,
-    Selecting,
-    Animation,
+    Selecting(Option<usize>),
+    Animation {
+        duration: usize,
+    },
     Timer(u32),
     SkippableTimer(u32),
     Voice,
@@ -39,6 +45,7 @@ struct View {
     stage: Stage,
     speaker: Vec<u8>,
     text: Vec<u8>,
+    page_finished: bool,
     save_title: Vec<u8>,
     checkpoint: Option<(Vec<u8>, Option<i16>)>,
     position: Option<ReadPosition>,
@@ -46,7 +53,7 @@ struct View {
     cell: usize,
     voice: Option<u32>,
     window: i16,
-    color: Option<[u8; 3]>,
+    colors: Vec<(usize, [u8; 3])>,
     frame_size: Option<(i16, i16)>,
     special_image: bool,
     shake: Option<(u8, i16, u32)>,
@@ -63,7 +70,9 @@ pub struct Player<'a> {
     scripts: Vec<Script<'a>>,
     archive: File,
     title: Title,
+    splash: Option<(usize, u16, Vec<u8>)>,
     menu: crate::story_menu::StoryMenu,
+    notice: Option<&'static [u8]>,
     renderer: Renderer,
     sound: Option<Sound>,
     machine: Machine,
@@ -97,6 +106,11 @@ impl<'a> Player<'a> {
     ) -> io::Result<Self> {
         let mut archive = game.archive.try_clone()?;
         let title = Title::new(&game.catalog, &mut archive)?;
+        let logo = crate::movie::Movie::start(
+            &game.root,
+            crate::movie::Clip::mvpl_resolved(3, true)?,
+            audio.clone(),
+        )?;
         let menu = crate::story_menu::StoryMenu::new(&game.catalog, &mut archive)?;
         let renderer = Renderer::new(&game.root)?;
         let sound = if let Some(sink) = audio.clone() {
@@ -112,7 +126,8 @@ impl<'a> Player<'a> {
         Ok(Self {
             game,
             calendar: None,
-            movie: None,
+            movie: Some(logo),
+            splash: None,
             movie_input: 0,
             sink: audio,
             archive,
@@ -132,16 +147,21 @@ impl<'a> Player<'a> {
                 ..View::default()
             },
             dirty: true,
+            notice: None,
         })
     }
     fn menu_active(&self) -> bool {
-        self.menu.controller.screen() != crate::menu::Screen::Story
+        self.notice.is_some() || self.menu.controller.screen() != crate::menu::Screen::Story
     }
     pub fn can_advance(&self) -> bool {
-        !self.menu_active() && matches!(self.view.screen, Screen::Text | Screen::Animation)
+        !self.menu_active() && matches!(self.view.screen, Screen::Text | Screen::Animation { .. })
     }
     pub fn advance(&mut self) -> io::Result<()> {
         match self.view.screen {
+            Screen::Standby(_) => {
+                self.view.screen = Screen::Title;
+                self.dirty = true;
+            }
             Screen::Title if self.view.selected == 0 => {
                 self.machine = initial();
                 self.ordinary.fill(0);
@@ -152,26 +172,31 @@ impl<'a> Player<'a> {
                     ..View::default()
                 };
             }
-            Screen::Text => {
-                self.view.text.clear();
-                self.view.speaker.clear();
-                self.view.screen = Screen::Running;
-            }
-            Screen::Selecting => {
-                self.view.choices.confirm(
-                    self.view.selected,
-                    &mut self.ordinary,
-                    &mut self.history,
-                )?;
-                self.view.rows.clear();
-                self.view.selected = 0;
-                self.view.screen = Screen::Running;
-            }
-            Screen::Animation if self.view.cell < 13 => {
-                self.view.cell += 1;
+            Screen::Title => {
+                match self.view.selected {
+                    1 => self.menu.controller = crate::menu::Controller::continue_game(0).unwrap(),
+                    2 => self.notice = Some(b"Settings unavailable"),
+                    3 => self.notice = Some(b"PSP profile unavailable"),
+                    4 => self.notice = Some(b"Reading the local game folder"),
+                    _ => return Err(invalid("invalid title selection")),
+                }
                 self.dirty = true;
             }
-            Screen::Animation => {
+            Screen::Text => {
+                // SELD overlays the preceding dialogue until the next page.
+                self.view.page_finished = true;
+                self.view.screen = Screen::Running;
+            }
+            Screen::Selecting(Some(row)) => {
+                self.view
+                    .choices
+                    .confirm(row, &mut self.ordinary, &mut self.history)?;
+                self.view.rows.clear();
+                self.view.screen = Screen::Running;
+            }
+            Screen::Animation { duration } => {
+                self.view.cell = duration;
+                self.dirty = true;
                 self.view.screen = Screen::Running;
             }
             _ => {}
@@ -195,6 +220,12 @@ impl<'a> Player<'a> {
             return Ok(());
         }
         match self.view.screen {
+            Screen::Splash => {
+                if let Some((_, time, _)) = &mut self.splash {
+                    *time = 0;
+                }
+                return Ok(());
+            }
             Screen::Title => {
                 if x < 300 || !(20..185).contains(&y) {
                     return Ok(());
@@ -202,14 +233,13 @@ impl<'a> Player<'a> {
                 self.view.selected = ((y - 20) / 33) as usize;
                 self.dirty = true;
             }
-            Screen::Selecting => {
+            Screen::Selecting(_) => {
                 let count = self.view.rows.len();
-                let step = 40.min(270 / count);
-                let top = (270 - count * step) / 2;
-                if !(16..464).contains(&x) || !(top..top + step * count).contains(&(y as usize)) {
+                let (top, step) = crate::render::choice_layout(count);
+                if !(16..464).contains(&x) || !(top..top + step * count as i32).contains(&y) {
                     return Ok(());
                 }
-                self.view.selected = (y as usize - top) / step;
+                self.view.screen = Screen::Selecting(Some(((y - top) / step) as usize));
             }
             _ => {}
         }
@@ -221,12 +251,45 @@ impl<'a> Player<'a> {
             return Ok(());
         }
         let pressed = |b: Button| pad.pressed & b as u32 != 0;
+        if matches!(self.view.screen, Screen::Standby(_)) {
+            if pressed(Button::Start) {
+                self.advance()?;
+            }
+            return Ok(());
+        }
+        if self.view.screen == Screen::Splash {
+            if (pressed(Button::Circle) || pressed(Button::Start) || pressed(Button::Cross))
+                && let Some((_, time, _)) = &mut self.splash
+            {
+                *time = 0;
+            }
+            return Ok(());
+        }
+        if self.notice.is_some() {
+            if pressed(Button::Circle) || pressed(Button::Cross) {
+                self.notice = None;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if self.view.screen == Screen::Title
+            && pressed(Button::Cross)
+            && matches!(
+                self.menu.controller.screen(),
+                crate::menu::Screen::Slots { .. }
+            )
+        {
+            self.menu.controller = crate::menu::Controller::story();
+            self.dirty = true;
+            return Ok(());
+        }
         if self.menu_active() || (pressed(Button::Triangle) && self.can_advance()) {
             match self.menu.press(pad, |_| false) {
                 crate::menu::Outcome::Changed => self.dirty = true,
                 crate::menu::Outcome::Submit(request) => {
                     // Do not acknowledge a write without a PSP profile backend.
                     self.menu.controller.abort(request);
+                    self.notice = Some(b"PSP save unavailable. No write made.");
                     self.dirty = true;
                 }
                 crate::menu::Outcome::Unknown | crate::menu::Outcome::Idle => {}
@@ -243,14 +306,13 @@ impl<'a> Player<'a> {
         if pressed(Button::Circle) || pressed(Button::Start) {
             return self.advance();
         }
-        let count = match self.view.screen {
-            Screen::Title => 5,
-            Screen::Selecting => self.view.rows.len(),
-            _ => return Ok(()),
-        };
         if pressed(Button::Up) || pressed(Button::Down) {
-            self.view.selected =
-                (self.view.selected + if pressed(Button::Up) { count - 1 } else { 1 }) % count;
+            let up = pressed(Button::Up);
+            match &mut self.view.screen {
+                Screen::Title => self.view.selected = next_row(Some(self.view.selected), 5, up),
+                Screen::Selecting(row) => *row = Some(next_row(*row, self.view.rows.len(), up)),
+                _ => return Ok(()),
+            }
             self.dirty = true;
         }
         Ok(())
@@ -263,11 +325,53 @@ impl<'a> Player<'a> {
             }
             self.movie = None;
             self.dirty = false;
+            match self.view.screen {
+                Screen::Logo => {
+                    let pixels = Title::splash(&self.game.catalog, &self.game.root, 4)?;
+                    self.splash = Some((4, 140, pixels));
+                    self.view.screen = Screen::Splash;
+                    self.dirty = true;
+                    return Ok(());
+                }
+                Screen::Demo => {
+                    self.view.screen = Screen::Standby(0);
+                    self.dirty = true;
+                    return Ok(());
+                }
+                _ => {}
+            }
         }
         if let Some(s) = &mut self.sound {
             s.tick()?;
         }
         if self.menu_active() {
+            return Ok(());
+        }
+        if let Screen::Standby(tick) = &mut self.view.screen {
+            *tick = tick.wrapping_add(1);
+            self.dirty = true;
+            return Ok(());
+        }
+        if let Some((index, time, _)) = &mut self.splash {
+            *time = time.saturating_sub(1);
+            if *time == 0 {
+                if *index == 4 {
+                    self.splash = Some((
+                        5,
+                        140,
+                        Title::splash(&self.game.catalog, &self.game.root, 5)?,
+                    ));
+                } else {
+                    self.splash = None;
+                    self.movie = Some(crate::movie::Movie::start(
+                        &self.game.root,
+                        crate::movie::Clip::mvpl_resolved(0, true)?,
+                        self.sink.clone(),
+                    )?);
+                    self.view.screen = Screen::Demo;
+                }
+                self.dirty = true;
+            }
             return Ok(());
         }
         if let Some(calendar) = &mut self.calendar {
@@ -307,9 +411,14 @@ impl<'a> Player<'a> {
             Screen::Voice if !self.sound.as_ref().is_some_and(Sound::voicing) => {
                 self.view.screen = Screen::Running
             }
-            Screen::Animation | Screen::Text if pad.held & Button::R as u32 != 0 => {
-                self.advance()?
+            Screen::Animation { duration } => {
+                self.view.cell += 1;
+                self.dirty = true;
+                if self.view.cell >= *duration || fast {
+                    self.advance()?;
+                }
             }
+            Screen::Text if fast => self.advance()?,
             _ => {}
         }
         if self.view.screen != Screen::Running {
@@ -336,6 +445,17 @@ impl<'a> Player<'a> {
         let images = &self.images;
         self.machine
             .run_slice(&ctx, bytes, &mut vars, &self.game.backgrounds, |event| {
+                if view.page_finished
+                    && matches!(
+                        &event,
+                        Event::Speaker { .. }
+                            | Event::Message { .. }
+                            | Event::Append { .. }
+                            | Event::MessageColor(_)
+                    )
+                {
+                    view.clear_page();
+                }
                 match event {
                     Event::Append { text, end } => {
                         view.text.extend_from_slice(text);
@@ -343,7 +463,8 @@ impl<'a> Player<'a> {
                             view.screen = Screen::Text;
                         }
                     }
-                    Event::MessageColor(rgb) => view.color = Some(rgb),
+                    // MCOL changes subsequent MSAD glyphs, not the whole line.
+                    Event::MessageColor(rgb) => view.colors.push((view.text.len(), rgb)),
                     Event::FrameSize(x, y) => view.frame_size = Some((x, y)),
                     Event::Snow { enabled, ticks } => view.snow = Some((enabled, ticks)),
                     Event::SpecialImage(value) => view.special_image = value,
@@ -397,19 +518,19 @@ impl<'a> Player<'a> {
                     }
                     Event::Layer(Change::Wait { slot }) => {
                         let layer = &view.stage.layers[slot];
-                        if layer
-                            .member
-                            .is_some_and(|m| catalog.names[m] == b"ANIM_BG_IMG03.MZP")
+                        if layer.animation != 0
+                            && let Some(member) = layer.member
                         {
+                            let track = crate::animation::Track::for_name(&catalog.names[member])?;
                             view.cell = 0;
-                            view.screen = Screen::Animation;
-                        } else {
-                            return Err(invalid("unresolved animation timing"));
+                            view.screen = Screen::Animation {
+                                duration: track.duration() * usize::from(layer.animation),
+                            };
                         }
                     }
-                    Event::Layer(change) => view
-                        .stage
-                        .apply(change, |key| Ok(images.stand_members(key)?.1))?,
+                    Event::Layer(change) => {
+                        view.stage.apply(change, |key| images.character(key))?
+                    }
                     Event::Speaker { name, .. } => {
                         view.speaker.clear();
                         view.speaker.extend_from_slice(name);
@@ -463,8 +584,8 @@ impl<'a> Player<'a> {
                             return Err(invalid("empty choice list"));
                         }
                         view.choices.show(destination, history)?;
-                        view.screen = Screen::Selecting;
-                        view.selected = 0;
+                        // 0x6E398: the first directional input establishes focus.
+                        view.screen = Screen::Selecting(None);
                     }
                     Event::Wait(wait) => {
                         view.screen = match wait {
@@ -477,8 +598,7 @@ impl<'a> Player<'a> {
                         }
                     }
                     Event::CloseWindow => {
-                        view.text.clear();
-                        view.speaker.clear();
+                        view.clear_page();
                         view.window = 0;
                     }
                     Event::WindowMode(mode) => view.window = mode,
@@ -530,12 +650,18 @@ impl<'a> Player<'a> {
         let mut pixels =
             if let Some(frame) = self.movie.as_ref().and_then(crate::movie::Movie::frame) {
                 frame[480 * 4..271 * 480 * 4].to_vec()
+            } else if let Some((_, _, image)) = &self.splash {
+                image.clone()
+            } else if matches!(v.screen, Screen::Logo | Screen::Demo) {
+                [0, 0, 0, 255].repeat(480 * 270)
+            } else if let Screen::Standby(tick) = v.screen {
+                self.title.standby(tick)?
             } else if let Some(calendar) = &self.calendar {
                 calendar.draw()?
             } else if v.screen == Screen::Title {
                 self.title.draw(v.selected)?
             } else {
-                self.renderer.set_animation_cell(v.cell);
+                self.renderer.set_animation_tick(v.cell);
                 self.renderer.draw(
                     &self.game.catalog,
                     &mut self.archive,
@@ -543,8 +669,12 @@ impl<'a> Player<'a> {
                     &v.stage,
                     &v.speaker,
                     &v.text,
+                    &v.colors,
                     &v.rows,
-                    v.selected,
+                    match v.screen {
+                        Screen::Selecting(row) => row,
+                        _ => None,
+                    },
                 )?
             };
         if let Some((direction, amplitude, left)) = v.shake {
@@ -570,11 +700,21 @@ impl<'a> Player<'a> {
         if self.menu_active() {
             self.menu.draw(&mut pixels, self.renderer.font())?;
         }
+        if let Some(text) = self.notice {
+            self.menu.notice(&mut pixels, self.renderer.font(), text)?;
+        }
         self.dirty = false;
         Ok(pixels)
     }
 }
 impl View {
+    fn clear_page(&mut self) {
+        self.text.clear();
+        self.colors.clear();
+        self.speaker.clear();
+        self.page_finished = false;
+    }
+
     fn mark(&mut self, pos: ReadPosition) -> io::Result<()> {
         if pos.group as usize >= self.read.len() {
             return Err(invalid("read group outside history"));
@@ -610,7 +750,26 @@ fn skip_respects_timer_gate_and_choice_boundary() {
     let mut required = Screen::Timer(5);
     assert!(!required.release_delay(true));
     assert!(required == Screen::Timer(5));
-    let mut choice = Screen::Selecting;
+    let mut choice = Screen::Selecting(None);
     assert!(!choice.release_delay(true));
-    assert!(choice == Screen::Selecting);
+    assert!(choice == Screen::Selecting(None));
+}
+
+fn next_row(current: Option<usize>, count: usize, up: bool) -> usize {
+    match (current, up) {
+        (None, true) | (Some(0), true) => count - 1,
+        (None, false) => 0,
+        (Some(i), true) => i - 1,
+        (Some(i), false) => (i + 1) % count,
+    }
+}
+
+#[test]
+fn first_direction_focuses_an_edge_before_wrapping() {
+    for n in [2, 4] {
+        assert_eq!(next_row(None, n, false), 0);
+        assert_eq!(next_row(None, n, true), n - 1);
+        assert_eq!(next_row(Some(0), n, true), n - 1);
+        assert_eq!(next_row(Some(n - 1), n, false), 0);
+    }
 }

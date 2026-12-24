@@ -297,6 +297,7 @@ pub(super) fn surface() -> abi::SurfaceInfo {
 }
 pub(super) fn key(code: &str) -> Option<Button> {
     match code {
+        "Enter" => Some(Button::Start),
         "KeyX" | "Space" => Some(Button::Circle),
         "KeyZ" => Some(Button::Cross),
         "KeyA" => Some(Button::Triangle),

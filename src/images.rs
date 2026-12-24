@@ -69,20 +69,36 @@ impl<'a> Images<'a> {
             .ok_or_else(|| invalid("unknown background name"))
     }
 
+    // The character directory at 0x21dac0 references 52-byte descriptors
+    // at 0x1c5e00. Four logical names do not match the file stem.
+    fn resolve_stand(&self, key: &[u8]) -> Option<usize> {
+        let file: &[u8] = match key {
+            b"ANIM_BG_IMG156_01.MZP" => b"ANIM_BG_IMG156_1.MZP",
+            b"ANIM_BG_IMG156_02.MZP" => b"ANIM_BG_IMG156_2.MZP",
+            b"ANIM_CHAR_SN1_5_2.MZP" => b"ANIM_CHAR_SN1_5.MZP",
+            b"ANIM_CHAR_SN1_5UP_2.MZP" => b"ANIM_CHAR_SN1_5UP.MZP",
+            _ => key,
+        };
+        self.find(&self.backgrounds, file)
+            .filter(|&n| matches!(n-self.backgrounds.start,0..=823 | 851..=866))
+            .or_else(|| self.find(&self.stands, file))
+    }
+
+    /// A lookup miss stores -1 at 0x69098. It is not a missing texture
+    /// read: a resolved member must still pass all archive and image checks.
+    pub fn character(&self, name: &[u8]) -> io::Result<Option<usize>> {
+        Ok(self.resolve_stand(&image_name(name)?))
+    }
+
     /// Returns (optional body ordinal, foreground ordinal), not thumbnail IDs.
     pub fn stand_members(&self, name: &[u8]) -> io::Result<(Option<usize>, usize)> {
         let mut key = image_name(name)?;
-        // The PSP character lookup also includes the leading background
-        // records. Resolve these before considering thumbnail duplicates.
-        if let Some(bg) = self
-            .find(&self.backgrounds, &key)
-            .filter(|&n| n - self.backgrounds.start < 824)
-        {
-            return Ok((None, bg));
-        }
         let foreground = self
-            .find(&self.stands, &key)
+            .resolve_stand(&key)
             .ok_or_else(|| invalid("unknown stand name"))?;
+        if self.backgrounds.contains(&foreground) {
+            return Ok((None, foreground));
+        }
         let mut body = None;
         if let Some(split) = key.iter().rposition(|&c| c == b'_') {
             let suffix = &key[split + 1..key.len() - 4];
@@ -146,9 +162,9 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
     let word = |i: usize| u16::from_le_bytes([h[i], h[i + 1]]) as usize;
     let (width, height, tw, th) = (word(0), word(2), word(4), word(6));
     let (cols, rows) = (word(8), word(10));
-    // Includes tall scrolling event backgrounds up to 800 x 1300.
+    // The character bank also contains vertically stacked animation cells.
     if !(1..=1024).contains(&width)
-        || !(1..=1300).contains(&height)
+        || !(1..=1440).contains(&height)
         || !(1..=256).contains(&tw)
         || !(1..=256).contains(&th)
         || width.div_ceil(tw) != cols

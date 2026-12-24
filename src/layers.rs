@@ -56,7 +56,10 @@ pub enum Change<'a> {
 
 impl Change<'_> {
     pub fn yields(&self) -> bool {
-        matches!(self, Self::Move { wait: true, .. } | Self::Scroll { .. } | Self::Wait { .. })
+        matches!(
+            self,
+            Self::Move { wait: true, .. } | Self::Scroll { .. } | Self::Wait { .. }
+        )
     }
 }
 
@@ -115,7 +118,10 @@ pub(crate) fn parse<'a>(cmd: &Command<'a>) -> io::Result<Option<Change<'a>>> {
             let duration = fields.nth(1).unwrap_or_default();
             // 0x695c4 checks exactly the second byte (ON, but not On).
             let wait = fields.next().and_then(|s| s.get(1)) == Some(&b'N');
-            let alpha = fields.next().filter(|s| !matches!(*s, b"" | b"*")).map(opacity);
+            let alpha = fields
+                .next()
+                .filter(|s| !matches!(*s, b"" | b"*"))
+                .map(opacity);
             Change::Move {
                 slot: layer(second)?,
                 x,
@@ -134,7 +140,10 @@ pub(crate) fn parse<'a>(cmd: &Command<'a>) -> io::Result<Option<Change<'a>>> {
             let Some(parent) = fields.next().and_then(|s| layer(s).ok()) else {
                 return Ok(None);
             };
-            Change::Parent { slot: layer(second)?, parent }
+            Change::Parent {
+                slot: layer(second)?,
+                parent,
+            }
         }
         b"STBS" => Change::Scroll {
             x: coordinate(second, 640, 800),
@@ -272,31 +281,66 @@ impl Stage {
     pub fn apply(
         &mut self,
         change: Change<'_>,
-        lookup: impl FnOnce(&[u8]) -> io::Result<usize>,
+        lookup: impl FnOnce(&[u8]) -> io::Result<Option<usize>>,
     ) -> io::Result<()> {
         match change {
             Change::Alpha { slot, alpha } => {
-                self.layers.get_mut(slot).ok_or_else(|| invalid("bad alpha slot"))?.alpha = alpha;
+                self.layers
+                    .get_mut(slot)
+                    .ok_or_else(|| invalid("bad alpha slot"))?
+                    .alpha = alpha;
                 self.motions[slot].fade = None;
             }
             Change::Parent { slot, parent } => {
                 if parent >= self.layers.len() {
                     return Err(invalid("bad parent slot"));
                 }
-                self.layers.get_mut(slot).ok_or_else(|| invalid("bad child slot"))?.parent = Some(parent);
+                self.layers
+                    .get_mut(slot)
+                    .ok_or_else(|| invalid("bad child slot"))?
+                    .parent = Some(parent);
             }
-            Change::Scroll { x, y, to_x, to_y, frames, mode } => {
+            Change::Scroll {
+                x,
+                y,
+                to_x,
+                to_y,
+                frames,
+                mode,
+            } => {
                 let start = [x.unwrap_or(self.scroll[0]), y.unwrap_or(self.scroll[1])];
                 let end = [to_x, to_y];
-                self.pan = Motion { start, end, frames, left: frames, mode, ..Motion::default() };
+                self.pan = Motion {
+                    start,
+                    end,
+                    frames,
+                    left: frames,
+                    mode,
+                    ..Motion::default()
+                };
                 self.scroll = if frames == 0 { end } else { start };
             }
-            Change::Move { slot, x, y, mode, frames, wait, alpha } => {
-                let layer = self.layers.get(slot).ok_or_else(|| invalid("bad move slot"))?;
+            Change::Move {
+                slot,
+                x,
+                y,
+                mode,
+                frames,
+                wait,
+                alpha,
+            } => {
+                let layer = self
+                    .layers
+                    .get(slot)
+                    .ok_or_else(|| invalid("bad move slot"))?;
                 let motion = self.motions[slot];
                 // Script state holds the destination immediately; the display
                 // interpolates separately (0x69490, 0x69728).
-                let [px, py] = if motion.left == 0 { [layer.x, layer.y] } else { motion.end };
+                let [px, py] = if motion.left == 0 {
+                    [layer.x, layer.y]
+                } else {
+                    motion.end
+                };
                 let dx = x.unwrap_or(px).wrapping_sub(px);
                 let dy = y.unwrap_or(py).wrapping_sub(py);
                 let from = motion.fade.map_or(layer.alpha, |(_, to)| to);
@@ -304,7 +348,11 @@ impl Stage {
                     if i != slot && (child.parent != Some(slot) || child.member.is_none()) {
                         continue;
                     }
-                    let start = if m.left == 0 { [child.x, child.y] } else { m.end };
+                    let start = if m.left == 0 {
+                        [child.x, child.y]
+                    } else {
+                        m.end
+                    };
                     let end = [start[0].wrapping_add(dx), start[1].wrapping_add(dy)];
                     *m = Motion {
                         start,
@@ -331,11 +379,7 @@ impl Stage {
                     .layers
                     .get_mut(slot)
                     .ok_or_else(|| invalid("bad character slot"))?;
-                let member = if name.is_empty() {
-                    None
-                } else {
-                    Some(lookup(name)?)
-                };
+                let member = if name.is_empty() { None } else { lookup(name)? };
                 layer.member = member;
                 if grouped {
                     layer.grouped = member.is_some();
@@ -408,7 +452,9 @@ fn grouped_clear_and_layer_aliases() {
         let change = parse(&crate::script::scan(row, 0).unwrap().unwrap())
             .unwrap()
             .unwrap();
-        stage.apply(change, |name| Ok(name[0] as usize)).unwrap();
+        stage
+            .apply(change, |name| Ok(Some(name[0] as usize)))
+            .unwrap();
     }
     assert_eq!((stage.layers[7].x, stage.layers[7].y), (-80, 40));
     assert_eq!(stage.layers[31].animation, 3);
@@ -450,8 +496,10 @@ fn motion_wait_and_direct_child_fade() {
         b"_STCA(,10,1);",
         b"_STCL(0,10,-100,*,0,0,100,ON,256);",
     ] {
-        let change = parse(&crate::script::scan(row, 0).unwrap().unwrap()).unwrap().unwrap();
-        stage.apply(change, |_| Ok(1)).unwrap();
+        let change = parse(&crate::script::scan(row, 0).unwrap().unwrap())
+            .unwrap()
+            .unwrap();
+        stage.apply(change, |_| Ok(Some(1))).unwrap();
     }
     for _ in 0..3 {
         assert!(stage.busy());
@@ -476,7 +524,9 @@ fn background_wait_does_not_block_on_async_character() {
         (b"_STCL(0,10,100,0,0,0,500,On,*);".as_slice(), false),
         (b"_STBS(0,,,-100,50,100,3);", true),
     ] {
-        let change = parse(&crate::script::scan(row, 0).unwrap().unwrap()).unwrap().unwrap();
+        let change = parse(&crate::script::scan(row, 0).unwrap().unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(change.yields(), wait);
         stage.apply(change, |_| panic!()).unwrap();
         assert_eq!(stage.busy(), wait);
@@ -487,4 +537,19 @@ fn background_wait_does_not_block_on_async_character() {
     assert_eq!(stage.scroll, [-80, 40]);
     assert!(!stage.busy());
     assert!(stage.layers[7].x < 80);
+}
+
+#[test]
+fn unbound_character_releases_previous_image() {
+    let mut stage = Stage::default();
+    let change = Change::Character {
+        slot: 7,
+        grouped: true,
+        name: b"actor",
+    };
+    stage.apply(change, |_| Ok(Some(3))).unwrap();
+    assert_eq!(stage.layers[7].member, Some(3));
+    stage.apply(change, |_| Ok(None)).unwrap();
+    assert_eq!(stage.layers[7].member, None);
+    assert!(!stage.layers[7].grouped);
 }

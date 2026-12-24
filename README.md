@@ -15,7 +15,9 @@ $env:SHINKI_EMU_FFMPEG = (Get-Command ffmpeg.exe).Source
 shinki-emu-headless run --core target/release/shinki_emu_hunex_ps.dll --game-dir $game --audio-device nullaudiodevice --frames 180 --capture-frame 120 --output $out
 ```
 
-使用与 CoreKit `d6606c3` 兼容的运行器。`X` 确认，`Z` 取消，`A` 打开故事菜单，方向键移动，按住 `E` 快进。独立运行器可以直接打开资源目录；Manager 的 PSP 预识别只接受部分介质布局，可能在调用核心前拒绝扁平目录。
+使用与 CoreKit `d6606c3` 兼容的运行器。开机标志和演示影片可按 `X` 跳过，在「Press START button」画面按 `Enter` 进入标题菜单。`X` 确认，`Z` 取消，`A` 打开故事菜单，按住 `E` 快进。剧情选项初始没有焦点，先按下方向键选中首行，或按上方向键选中末行，再按 `X` 确认。触控可直接点选。
+
+独立运行器可以直接打开资源目录；Manager 的 PSP 预识别只接受部分介质布局，可能在调用核心前拒绝扁平目录。
 
 ## 覆盖审计
 
@@ -32,6 +34,7 @@ cargo run --locked --release --example audit_vm -- $usrdir
 | 真实脚本 | 55 个场景、330,707 条记录，Z 系列按前两字节归组后共 54 类 |
 | 静态跳转 | 133 个显式目标均落在记录边界 |
 | 零初值 VM | 88 组输入与静态推导逐组相符，返回脚本 2040、3040、4070、5050、6070、7070 |
+| 原生无头实测 | 不同开发构建中，六组代表输入均播出片尾并返回标题；未验证冷启动解锁和双向存档 |
 | 宿主交互 | 实测指针撤销、暂停恢复、手柄、按键、帧节拍、菜单命令、取消及关闭 |
 
 ## 生产包

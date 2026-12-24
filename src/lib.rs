@@ -2,6 +2,7 @@
 #[allow(unsafe_code)]
 mod core;
 pub use core::hunex_query;
+mod animation;
 mod calendar;
 pub mod game;
 mod movie;

@@ -98,6 +98,12 @@ impl StoryMenu {
         self.controller.input(pad, occupied)
     }
 
+    pub fn notice(&self, frame: &mut [u8], font: &[Surface], text: &[u8]) -> io::Result<()> {
+        let mut canvas = Canvas { frame, font };
+        self.panel(&mut canvas, [68, 80, 344, 96])?;
+        canvas.text(text, 96, 119, 14, 16, [255; 4])
+    }
+
     pub fn draw(&self, frame: &mut [u8], font: &[Surface]) -> io::Result<()> {
         if frame.len() != WIDTH * 270 * 4 {
             return Err(invalid("invalid menu frame"));

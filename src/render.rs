@@ -19,6 +19,15 @@ const WIDTH: usize = 480;
 const HEIGHT: usize = 270;
 const WHITE: [u8; 4] = [255; 4];
 
+// 0x6ED30: rows are centered around 152 in the scene's 0.6-scale viewport.
+pub(crate) fn choice_layout(count: usize) -> (i32, i32) {
+    let step = 34.min(HEIGHT as i32 / count as i32);
+    (
+        (91 - step * count as i32 / 2).clamp(0, HEIGHT as i32 - step * count as i32),
+        step,
+    )
+}
+
 fn raster(surface: &Surface) -> io::Result<Raster<'_>> {
     Raster::new(&surface.pixels, surface.width, surface.height)
         .ok_or_else(|| invalid("invalid scene raster"))
@@ -104,7 +113,7 @@ impl Renderer {
     }
 
     /// The player owns animation time, including pause and skip.
-    pub fn set_animation_cell(&mut self, cell: usize) {
+    pub fn set_animation_tick(&mut self, cell: usize) {
         self.cell = cell;
     }
 
@@ -117,8 +126,9 @@ impl Renderer {
         stage: &Stage,
         speaker: &[u8],
         text: &[u8],
+        colors: &[(usize, [u8; 3])],
         choices: &[Vec<u8>],
-        selected: usize,
+        selected: Option<usize>,
     ) -> io::Result<Vec<u8>> {
         if self.art.is_none() {
             self.art = Some(Artwork::load(catalog, archive)?);
@@ -163,14 +173,21 @@ impl Renderer {
             canvas.overlay(&art.window, 0, 147, 128)?;
             if !speaker.is_empty() {
                 canvas.overlay(&art.name, 0, 154, 128)?;
-                canvas.line(speaker, Metrics::NAME, Some(32.0), 163)?;
+                canvas.line(speaker, Metrics::NAME, Some(32.0), 163, 0, &[])?;
             }
             let mut y = 199;
             let mut start = 0;
             let mut i = 0;
             while i < text.len() && text[i] != 0 {
                 if matches!(text[i], b'^' | b'\n' | b'\r') {
-                    canvas.line(&text[start..i], Metrics::DIALOGUE, Some(9.0), y)?;
+                    canvas.line(
+                        &text[start..i],
+                        Metrics::DIALOGUE,
+                        Some(9.0),
+                        y,
+                        start,
+                        colors,
+                    )?;
                     y += 22;
                     i += if text[i..].starts_with(b"\r\n") { 2 } else { 1 };
                     start = i;
@@ -179,7 +196,14 @@ impl Renderer {
                     i += font::glyph(&text[i..])?.unwrap().bytes;
                 }
             }
-            canvas.line(&text[start..i], Metrics::DIALOGUE, Some(9.0), y)?;
+            canvas.line(
+                &text[start..i],
+                Metrics::DIALOGUE,
+                Some(9.0),
+                y,
+                start,
+                colors,
+            )?;
             if choices.is_empty() {
                 raster(&art.cursor)?.sprite(
                     canvas.pixels,
@@ -191,14 +215,13 @@ impl Renderer {
             }
         }
         if !choices.is_empty() {
-            if selected >= choices.len() || choices.len() > HEIGHT / 30 {
+            if selected.is_some_and(|row| row >= choices.len()) || choices.len() > HEIGHT / 30 {
                 return Err(invalid("invalid choice layout"));
             }
-            let step = 40.min(HEIGHT / choices.len()) as i32;
-            let top = (HEIGHT as i32 - choices.len() as i32 * step) / 2;
+            let (top, step) = choice_layout(choices.len());
             for (i, choice) in choices.iter().enumerate() {
                 let y = top + i as i32 * step;
-                let plate = &art.choices[usize::from(selected == i)];
+                let plate = &art.choices[usize::from(selected == Some(i))];
                 raster(plate)?.sprite(
                     canvas.pixels,
                     WIDTH,
@@ -206,7 +229,12 @@ impl Renderer {
                     [16 * 16, y * 16, 448 * 16, step * 16],
                     WHITE,
                 );
-                canvas.line(choice, Metrics::DIALOGUE, None, y + (step - 17) / 2)?;
+                let metrics = Metrics {
+                    scale_x: 0.94,
+                    scale_y: 0.8,
+                    spacing: 0,
+                };
+                canvas.line(choice, metrics, Some(46.0), y + (step - 13) / 2, 0, &[])?;
             }
         }
         Ok(pixels)
@@ -281,16 +309,30 @@ fn compose(
         let y = -16 + i32::from(layer.y) * 272 / 30;
         let fg = &stand.foreground;
         if name == b"ANIM_BG_IMG03.MZP" {
-            // Fourteen 64-row cells; the single-line cells occupy the upper half.
-            if (fg.width, fg.height) != (416, 896) || cell >= 14 {
-                return Err(invalid("invalid prologue animation cell"));
+            if (fg.width, fg.height) != (416, 896) {
+                return Err(invalid("invalid prologue animation atlas"));
             }
-            let h = if matches!(cell, 7 | 13) { 52 } else { 26 };
+            let image = raster(fg)?;
+            for (row, dx, dy, opacity) in crate::animation::captions(cell) {
+                let alpha = (u16::from(opacity) * u16::from(layer.alpha) / 255) as u8;
+                image.sprite(
+                    &mut pixels,
+                    WIDTH,
+                    [0, row * 64, 416, 64],
+                    [x + dx, y + dy, 416 * 12, 64 * 272 * 16 / 360],
+                    [255, 255, 255, alpha],
+                );
+            }
+        } else if name == b"ANIM_BG_IMG241_00.MZP" {
+            if (fg.width, fg.height) != (480, 1344) {
+                return Err(invalid("invalid character animation atlas"));
+            }
+            let row = crate::animation::sequence_row(cell);
             raster(fg)?.sprite(
                 &mut pixels,
                 WIDTH,
-                [0, cell as i32 * 64, 416, h],
-                [x + 21 * 16, y + 137 * 16 - h * 6, 416 * 12, h * 12],
+                [0, row * 448, 480, 448],
+                [x, y, 480 * 12, 448 * 272 * 16 / 360],
                 tint,
             );
         } else {
@@ -326,13 +368,29 @@ impl Canvas<'_> {
         Ok(())
     }
 
-    fn line(&mut self, text: &[u8], metrics: Metrics, left: Option<f32>, y: i32) -> io::Result<()> {
+    fn line(
+        &mut self,
+        text: &[u8],
+        metrics: Metrics,
+        left: Option<f32>,
+        y: i32,
+        mut offset: usize,
+        mut colors: &[(usize, [u8; 3])],
+    ) -> io::Result<()> {
+        let mut tint = WHITE;
         let scale = 0.75;
         let x = match left {
             Some(x) => x,
             None => (WIDTH as f32 - metrics.layout(text, 0.0, |_, _| Ok(()))? * scale) / 2.0,
         };
         metrics.layout(text, 0.0, |g, pen| {
+            while let Some(&(at, rgb)) = colors.first()
+                && at <= offset
+            {
+                tint[..3].copy_from_slice(&rgb);
+                colors = &colors[1..];
+            }
+            offset += g.bytes;
             let page = self
                 .font
                 .get(g.page)
@@ -348,7 +406,7 @@ impl Canvas<'_> {
                     (g.width as f32 * metrics.scale_x * 12.0).round() as i32,
                     (Glyph::HEIGHT as f32 * metrics.scale_y * 12.0).round() as i32,
                 ],
-                WHITE,
+                tint,
             );
             Ok(())
         })?;
