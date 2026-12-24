@@ -1,0 +1,15 @@
+/target/
+
+*.iso
+*.elf
+*.i64
+*.MRG
+*.mrg
+*.mzx
+*.MZX
+*.pmf
+*.afs
+*.BIN
+*.SFO
+.shinki/ppsspp/
+PSP_GAME/

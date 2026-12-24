@@ -1,0 +1,28 @@
+[package]
+name = "hunex-ps"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+repository = "https://github.com/Project-Shinkirou/shinki-emu-hunex-ps"
+
+[lib]
+name = "shinki_emu_hunex_ps"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+dynamic-plugin-export = []
+
+[build-dependencies]
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+
+[dependencies]
+kira = { version = "=0.12.5", default-features = false }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", default-features = false, features = ["runtime", "storage"] }
+shinki-emu-formats = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+knife-core = { git = "https://github.com/WorkingWarrior/knife.git", rev = "429d1828f9447af17366155bddc492f5a080af73" }
+roukaku-legacy-media = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
+
+[target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
+shinki-emu-playback = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }

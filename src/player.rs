@@ -1,0 +1,616 @@
+use crate::{
+    game::{Game, IDS},
+    images::Images,
+    invalid,
+    layers::{Change, Stage},
+    render::Renderer,
+    scene::{Bgm, Choices, Event, Machine, ReadPosition, TextEnd, Wait},
+    script::{Branch, Calls, Pc, Script, Variables},
+    sound::Sound,
+    title::Title,
+};
+use shinki_emu_formats::psp::{Button, Pad};
+use shinki_emu_sdk::host_audio::HostAudioSink;
+use std::{
+    fs::File,
+    io,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+#[derive(PartialEq, Eq, Default)]
+enum Screen {
+    #[default]
+    Title,
+    Running,
+    Text,
+    Selecting,
+    Animation,
+    Timer(u32),
+    SkippableTimer(u32),
+    Voice,
+}
+#[derive(Default)]
+struct View {
+    screen: Screen,
+    selected: usize,
+    choices: Choices,
+    rows: Vec<Vec<u8>>,
+    stage: Stage,
+    speaker: Vec<u8>,
+    text: Vec<u8>,
+    save_title: Vec<u8>,
+    checkpoint: Option<(Vec<u8>, Option<i16>)>,
+    position: Option<ReadPosition>,
+    read: Vec<u8>,
+    cell: usize,
+    voice: Option<u32>,
+    window: i16,
+    color: Option<[u8; 3]>,
+    frame_size: Option<(i16, i16)>,
+    special_image: bool,
+    shake: Option<(u8, i16, u32)>,
+    fade: Option<(i16, u32, u32)>,
+    snow: Option<(bool, u32)>,
+}
+pub struct Player<'a> {
+    calendar: Option<crate::calendar::Calendar>,
+    movie: Option<crate::movie::Movie>,
+    sink: Option<Arc<HostAudioSink>>,
+    movie_input: u32,
+    game: &'a Game,
+    images: Images<'a>,
+    scripts: Vec<Script<'a>>,
+    archive: File,
+    title: Title,
+    menu: crate::story_menu::StoryMenu,
+    renderer: Renderer,
+    sound: Option<Sound>,
+    machine: Machine,
+    ordinary: [i16; 1200],
+    special: [i16; 101],
+    history: [u8; 256],
+    gallery: [u8; 114],
+    view: View,
+    pub dirty: bool,
+}
+
+fn initial() -> Machine {
+    Machine {
+        pc: Pc {
+            script: 0,
+            offset: 0,
+        },
+        calls: Calls::default(),
+        background: -1,
+        bgm: Bgm {
+            track: -1,
+            volume: 255,
+        },
+    }
+}
+impl<'a> Player<'a> {
+    pub fn new(
+        game: &'a Game,
+        audio: Option<Arc<HostAudioSink>>,
+        cancel: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
+        let mut archive = game.archive.try_clone()?;
+        let title = Title::new(&game.catalog, &mut archive)?;
+        let menu = crate::story_menu::StoryMenu::new(&game.catalog, &mut archive)?;
+        let renderer = Renderer::new(&game.root)?;
+        let sound = if let Some(sink) = audio.clone() {
+            let mut s = Sound::new(&game.root, sink)?;
+            s.set_cancel(cancel);
+            if let Some(exe) = std::env::var_os("SHINKI_EMU_FFMPEG") {
+                s.set_ffmpeg(&PathBuf::from(exe));
+            }
+            Some(s)
+        } else {
+            None
+        };
+        Ok(Self {
+            game,
+            calendar: None,
+            movie: None,
+            movie_input: 0,
+            sink: audio,
+            archive,
+            title,
+            menu,
+            renderer,
+            sound,
+            images: Images::new(&game.catalog)?,
+            scripts: game.scripts()?,
+            machine: initial(),
+            gallery: [0; 114],
+            ordinary: [0; 1200],
+            special: [0; 101],
+            history: [0; 256],
+            view: View {
+                read: vec![0; 0xfb4],
+                ..View::default()
+            },
+            dirty: true,
+        })
+    }
+    fn menu_active(&self) -> bool {
+        self.menu.controller.screen() != crate::menu::Screen::Story
+    }
+    pub fn can_advance(&self) -> bool {
+        !self.menu_active() && matches!(self.view.screen, Screen::Text | Screen::Animation)
+    }
+    pub fn advance(&mut self) -> io::Result<()> {
+        match self.view.screen {
+            Screen::Title if self.view.selected == 0 => {
+                self.machine = initial();
+                self.ordinary.fill(0);
+                let read = std::mem::take(&mut self.view.read);
+                self.view = View {
+                    screen: Screen::Running,
+                    read,
+                    ..View::default()
+                };
+            }
+            Screen::Text => {
+                self.view.text.clear();
+                self.view.speaker.clear();
+                self.view.screen = Screen::Running;
+            }
+            Screen::Selecting => {
+                self.view.choices.confirm(
+                    self.view.selected,
+                    &mut self.ordinary,
+                    &mut self.history,
+                )?;
+                self.view.rows.clear();
+                self.view.selected = 0;
+                self.view.screen = Screen::Running;
+            }
+            Screen::Animation if self.view.cell < 13 => {
+                self.view.cell += 1;
+                self.dirty = true;
+            }
+            Screen::Animation => {
+                self.view.screen = Screen::Running;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub fn tap(&mut self, button: u32, x: i32, y: i32) -> io::Result<()> {
+        if self.menu_active() || button == shinki_emu_abi::BUTTON_SECONDARY || self.movie.is_some()
+        {
+            let mut pad = Pad::default();
+            let action = match button {
+                shinki_emu_abi::BUTTON_SECONDARY if self.menu_active() => Button::Cross,
+                shinki_emu_abi::BUTTON_SECONDARY => Button::Triangle,
+                shinki_emu_abi::BUTTON_PRIMARY => Button::Circle,
+                _ => return Ok(()),
+            };
+            pad.update(action as u32, [0; 2]);
+            return self.press(&pad);
+        }
+        if button != shinki_emu_abi::BUTTON_PRIMARY {
+            return Ok(());
+        }
+        match self.view.screen {
+            Screen::Title => {
+                if x < 300 || !(20..185).contains(&y) {
+                    return Ok(());
+                }
+                self.view.selected = ((y - 20) / 33) as usize;
+                self.dirty = true;
+            }
+            Screen::Selecting => {
+                let count = self.view.rows.len();
+                let step = 40.min(270 / count);
+                let top = (270 - count * step) / 2;
+                if !(16..464).contains(&x) || !(top..top + step * count).contains(&(y as usize)) {
+                    return Ok(());
+                }
+                self.view.selected = (y as usize - top) / step;
+            }
+            _ => {}
+        }
+        self.advance()
+    }
+    pub fn press(&mut self, pad: &Pad) -> io::Result<()> {
+        if self.movie.is_some() {
+            self.movie_input |= pad.pressed;
+            return Ok(());
+        }
+        let pressed = |b: Button| pad.pressed & b as u32 != 0;
+        if self.menu_active() || (pressed(Button::Triangle) && self.can_advance()) {
+            match self.menu.press(pad, |_| false) {
+                crate::menu::Outcome::Changed => self.dirty = true,
+                crate::menu::Outcome::Submit(request) => {
+                    // Do not acknowledge a write without a PSP profile backend.
+                    self.menu.controller.abort(request);
+                    self.dirty = true;
+                }
+                crate::menu::Outcome::Unknown | crate::menu::Outcome::Idle => {}
+            }
+            return Ok(());
+        }
+        if self
+            .view
+            .screen
+            .release_delay(pressed(Button::Circle) || pressed(Button::R))
+        {
+            return Ok(());
+        }
+        if pressed(Button::Circle) || pressed(Button::Start) {
+            return self.advance();
+        }
+        let count = match self.view.screen {
+            Screen::Title => 5,
+            Screen::Selecting => self.view.rows.len(),
+            _ => return Ok(()),
+        };
+        if pressed(Button::Up) || pressed(Button::Down) {
+            self.view.selected =
+                (self.view.selected + if pressed(Button::Up) { count - 1 } else { 1 }) % count;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self, pad: &Pad) -> io::Result<()> {
+        if let Some(movie) = &mut self.movie {
+            if !movie.tick(std::mem::take(&mut self.movie_input))? {
+                self.dirty = movie.frame().is_some();
+                return Ok(());
+            }
+            self.movie = None;
+            self.dirty = false;
+        }
+        if let Some(s) = &mut self.sound {
+            s.tick()?;
+        }
+        if self.menu_active() {
+            return Ok(());
+        }
+        if let Some(calendar) = &mut self.calendar {
+            self.dirty = true;
+            if !calendar.tick(pad.held & (Button::R as u32 | Button::Circle as u32) != 0) {
+                return Ok(());
+            }
+            self.calendar = None;
+        }
+        let fast = pad.held & Button::R as u32 != 0;
+        self.dirty |= self.view.stage.tick();
+        if self.view.stage.busy() {
+            return Ok(());
+        }
+        if let Some((_, _, remaining)) = &mut self.view.shake {
+            *remaining = remaining.saturating_sub(1);
+            self.dirty = true;
+            if *remaining == 0 {
+                self.view.shake = None;
+            }
+        }
+        if let Some((_, _, remaining)) = &mut self.view.fade {
+            *remaining = remaining.saturating_sub(1);
+            self.dirty = true;
+            if *remaining == 0 {
+                self.view.fade = None;
+            }
+        }
+        self.view.screen.release_delay(fast);
+        match &mut self.view.screen {
+            Screen::Timer(left) | Screen::SkippableTimer(left) => {
+                *left = left.saturating_sub(1);
+                if *left == 0 {
+                    self.view.screen = Screen::Running;
+                }
+            }
+            Screen::Voice if !self.sound.as_ref().is_some_and(Sound::voicing) => {
+                self.view.screen = Screen::Running
+            }
+            Screen::Animation | Screen::Text if pad.held & Button::R as u32 != 0 => {
+                self.advance()?
+            }
+            _ => {}
+        }
+        if self.view.screen != Screen::Running {
+            return Ok(());
+        }
+        let ctx = Branch {
+            scripts: &self.scripts,
+            ids: &IDS,
+            blocked: false,
+            condition: 0,
+        };
+        let bytes = self
+            .game
+            .scenes
+            .get(self.machine.pc.script as usize)
+            .ok_or_else(|| invalid("invalid scene index"))?;
+        let mut vars = Variables {
+            ordinary: &mut self.ordinary,
+            special: &mut self.special,
+        };
+        let view = &mut self.view;
+        let sound = &mut self.sound;
+        let catalog = &self.game.catalog;
+        let images = &self.images;
+        self.machine
+            .run_slice(&ctx, bytes, &mut vars, &self.game.backgrounds, |event| {
+                match event {
+                    Event::Append { text, end } => {
+                        view.text.extend_from_slice(text);
+                        if end != TextEnd::Continue {
+                            view.screen = Screen::Text;
+                        }
+                    }
+                    Event::MessageColor(rgb) => view.color = Some(rgb),
+                    Event::FrameSize(x, y) => view.frame_size = Some((x, y)),
+                    Event::Snow { enabled, ticks } => view.snow = Some((enabled, ticks)),
+                    Event::SpecialImage(value) => view.special_image = value,
+                    Event::Shake {
+                        direction,
+                        amplitude,
+                        ticks,
+                    } => {
+                        view.shake = Some((direction, amplitude, ticks));
+                    }
+                    Event::Fade { mode, ticks } => {
+                        view.fade = Some((mode, ticks, ticks));
+                        view.screen = Screen::Timer(ticks);
+                    }
+                    Event::UnlockImage(name) => {
+                        let id = images.background_id(name)? as usize;
+                        self.gallery[id / 8] |= 1 << (id % 8);
+                    }
+                    Event::BackgroundWait => view.screen = Screen::Running,
+                    Event::StopEffect { channel, fade } => {
+                        if let Some(s) = sound {
+                            s.stop_effect(channel as usize, fade);
+                        }
+                    }
+                    Event::ReturnToMenu => {
+                        if let Some(s) = sound {
+                            s.stop(0);
+                            s.stop_voice();
+                        }
+                        view.screen = Screen::Title;
+                        view.selected = 0;
+                    }
+                    Event::Position(pos) | Event::Label { position: pos, .. } => view.mark(pos)?,
+                    Event::Message {
+                        position,
+                        text,
+                        end,
+                    } => {
+                        if !fast
+                            && let Some(id) = view.voice
+                            && let Some(s) = sound
+                        {
+                            s.voice(catalog, id)?;
+                        }
+                        view.voice = None;
+                        view.mark(position)?;
+                        view.text.extend_from_slice(text);
+                        if end != TextEnd::Continue {
+                            view.screen = Screen::Text;
+                        }
+                    }
+                    Event::Layer(Change::Wait { slot }) => {
+                        let layer = &view.stage.layers[slot];
+                        if layer
+                            .member
+                            .is_some_and(|m| catalog.names[m] == b"ANIM_BG_IMG03.MZP")
+                        {
+                            view.cell = 0;
+                            view.screen = Screen::Animation;
+                        } else {
+                            return Err(invalid("unresolved animation timing"));
+                        }
+                    }
+                    Event::Layer(change) => view
+                        .stage
+                        .apply(change, |key| Ok(images.stand_members(key)?.1))?,
+                    Event::Speaker { name, .. } => {
+                        view.speaker.clear();
+                        view.speaker.extend_from_slice(name);
+                    }
+                    Event::Voice { immediate, id, .. } => {
+                        if fast {
+                            view.voice = None;
+                        } else if immediate {
+                            if let Some(id) = id
+                                && let Some(s) = sound
+                            {
+                                s.voice(catalog, id)?;
+                            }
+                        } else {
+                            view.voice = id;
+                        }
+                    }
+                    Event::Effect { channel, name } => {
+                        if let Some(s) = sound {
+                            if name.is_empty() {
+                                s.stop_effect(channel as usize, 0);
+                            } else if !fast {
+                                s.effect(catalog, channel as usize, name)?;
+                            }
+                        }
+                    }
+                    Event::Music { track, fade } => {
+                        if let Some(s) = sound {
+                            s.music(catalog, track, fade)?;
+                        }
+                    }
+                    Event::Stop => {
+                        if let Some(s) = sound {
+                            s.stop(0);
+                        }
+                    }
+                    Event::MusicFade(fade) => {
+                        if let Some(s) = sound {
+                            s.stop(fade);
+                        }
+                    }
+                    Event::RegisterChoice { value, text } => {
+                        view.choices.register(value)?;
+                        view.rows.push(text.to_vec());
+                    }
+                    Event::ShowChoices {
+                        destination,
+                        history,
+                    } => {
+                        if view.rows.is_empty() {
+                            return Err(invalid("empty choice list"));
+                        }
+                        view.choices.show(destination, history)?;
+                        view.screen = Screen::Selecting;
+                        view.selected = 0;
+                    }
+                    Event::Wait(wait) => {
+                        view.screen = match wait {
+                            Wait::Voice(_) => Screen::Voice,
+                            Wait::Timed { ticks, parameter } if parameter <= 0 => {
+                                Screen::SkippableTimer(ticks as u32)
+                            }
+                            Wait::Timed { ticks, .. } => Screen::Timer(ticks as u32),
+                            _ => Screen::Text,
+                        }
+                    }
+                    Event::CloseWindow => {
+                        view.text.clear();
+                        view.speaker.clear();
+                        view.window = 0;
+                    }
+                    Event::WindowMode(mode) => view.window = mode,
+                    Event::SaveTitle(text) => {
+                        view.save_title.clear();
+                        view.save_title.extend_from_slice(text);
+                    }
+                    Event::AutoSave { parameter } => {
+                        view.checkpoint = Some((view.save_title.clone(), parameter));
+                    }
+                    Event::FadeBarrier { .. } => view.screen = Screen::Timer(1),
+                    Event::Background(_) => view.stage.reset_scroll(),
+                    Event::Fallthrough(_) => {}
+                    Event::VisualEvent(fields) => {
+                        self.calendar = Some(crate::calendar::Calendar::new(
+                            catalog,
+                            &mut self.archive,
+                            fields,
+                        )?);
+                    }
+                    Event::Motion(_) | Event::Movie { .. } => {
+                        use crate::movie::{Clip, Movie};
+                        let clip = match event {
+                            Event::Motion(index) => Clip::stmv(index)?,
+                            Event::Movie { index, skippable } => {
+                                Clip::mvpl_resolved(index, skippable)?
+                            }
+                            _ => unreachable!(),
+                        };
+                        if !clip.bypass(pad.held & Button::R as u32 != 0) {
+                            self.movie =
+                                Some(Movie::start(&self.game.root, clip, self.sink.clone())?);
+                        }
+                        if matches!(event, Event::Movie { .. })
+                            && let Some(s) = sound
+                        {
+                            s.stop(0);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        self.dirty |=
+            self.calendar.is_some() || view.screen != Screen::Running || view.stage.busy();
+        Ok(())
+    }
+    pub fn draw(&mut self) -> io::Result<Vec<u8>> {
+        let v = &self.view;
+        let mut pixels =
+            if let Some(frame) = self.movie.as_ref().and_then(crate::movie::Movie::frame) {
+                frame[480 * 4..271 * 480 * 4].to_vec()
+            } else if let Some(calendar) = &self.calendar {
+                calendar.draw()?
+            } else if v.screen == Screen::Title {
+                self.title.draw(v.selected)?
+            } else {
+                self.renderer.set_animation_cell(v.cell);
+                self.renderer.draw(
+                    &self.game.catalog,
+                    &mut self.archive,
+                    self.machine.background,
+                    &v.stage,
+                    &v.speaker,
+                    &v.text,
+                    &v.rows,
+                    v.selected,
+                )?
+            };
+        if let Some((direction, amplitude, left)) = v.shake {
+            let step = i32::from(amplitude) * if left % 2 == 0 { 1 } else { -1 };
+            let (x, y) = match direction {
+                b'H' => (step, 0),
+                b'V' => (0, step),
+                _ => (step, if left % 4 < 2 { step } else { -step }),
+            };
+            let mut shifted = vec![0; pixels.len()];
+            let src = roukaku_legacy_media::composite::Raster::new(&pixels, 480, 270)
+                .ok_or_else(|| invalid("invalid shake source"))?;
+            src.modulated_region(&mut shifted, 480, (x, y), [0, 0, 480, 270], [255; 4]);
+            pixels = shifted;
+        }
+        if let Some((_, total, left)) = v.fade {
+            for pixel in pixels.chunks_exact_mut(4) {
+                for c in &mut pixel[..3] {
+                    *c = (u32::from(*c) * left / total) as u8;
+                }
+            }
+        }
+        if self.menu_active() {
+            self.menu.draw(&mut pixels, self.renderer.font())?;
+        }
+        self.dirty = false;
+        Ok(pixels)
+    }
+}
+impl View {
+    fn mark(&mut self, pos: ReadPosition) -> io::Result<()> {
+        if pos.group as usize >= self.read.len() {
+            return Err(invalid("read group outside history"));
+        }
+        if let Some(prev) = self.position.replace(pos) {
+            let row = &mut self.read[prev.group as usize];
+            *row = (*row).max(prev.line);
+        }
+        Ok(())
+    }
+}
+
+impl Screen {
+    // 0x6d384: positive field 2 prevents a held R or a confirm edge from
+    // clearing the timer. Neither input may confirm the next line as well.
+    fn release_delay(&mut self, requested: bool) -> bool {
+        if requested && matches!(self, Self::SkippableTimer(_)) {
+            *self = Self::Running;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[test]
+fn skip_respects_timer_gate_and_choice_boundary() {
+    let mut delay = Screen::SkippableTimer(1200);
+    assert!(!delay.release_delay(false));
+    assert!(delay.release_delay(true));
+    assert!(!delay.release_delay(true));
+    assert!(delay == Screen::Running);
+    let mut required = Screen::Timer(5);
+    assert!(!required.release_delay(true));
+    assert!(required == Screen::Timer(5));
+    let mut choice = Screen::Selecting;
+    assert!(!choice.release_delay(true));
+    assert!(choice == Screen::Selecting);
+}

@@ -1,0 +1,43 @@
+# HuneX PS
+
+ShinkiEMU ABI v4 原生 PSP 核心，当前只验证了 ULJM-05889 日版 1.00 的部分行为。Windows x64 已运行标题、序章、日历、首句对白和故事菜单。需要自备明文资源；仓库不提供游戏、脚本、存档、密钥或资源解密工具。
+
+**尚不支持原版存档读写。** 选槽界面可用于检查菜单和取消行为，不能保存进度。设置、额外内容、部分素材和演出、全路线对照及重启解锁仍未验收。请勿用日常存档目录测试。
+
+## 本地运行
+
+使用 Rust 2024、Windows MSVC x64、Python 3.11+ 和支持 ATRAC3plus、H.264 的 FFmpeg。运行时资源目录为包含 `allpac.hed`、`parts.hed` 等文件的 `USRDIR`，`INSDIR/ALLPAC.MRG` 放在同级，或按 Manager 扁平导入布局放在资源根下。只读明文资源，运行时不需要 ELF。
+
+```powershell
+cargo test --locked
+cargo build --locked --release --lib --features dynamic-plugin-export
+$env:SHINKI_EMU_FFMPEG = (Get-Command ffmpeg.exe).Source
+shinki-emu-headless run --core target/release/shinki_emu_hunex_ps.dll --game-dir $game --audio-device nullaudiodevice --frames 180 --capture-frame 120 --output $out
+```
+
+使用与 CoreKit `d6606c3` 兼容的运行器。`X` 确认，`Z` 取消，`A` 打开故事菜单，方向键移动，按住 `E` 快进。独立运行器可以直接打开资源目录；Manager 的 PSP 预识别只接受部分介质布局，可能在调用核心前拒绝扁平目录。
+
+## 覆盖审计
+
+```powershell
+cargo run --locked --release --example audit_scenes -- $usrdir $allpac $elf
+cargo run --locked --release --example route_graph -- $usrdir $allpac $elf
+cargo run --locked --release --example audit_vm -- $usrdir
+```
+
+前两项从自备同版 ELF 读取脚本编号表，分别统计指令和检查静态跳转、推导选择与条件。第三项从初始场景逐组执行 VM，登记事件并通过选项控制器选择，不播放音画或写入存档。**这些工具不能证明实际通关。**
+
+| Windows x64 检查 | 结果 |
+|---|---|
+| 真实脚本 | 55 个场景、330,707 条记录，Z 系列按前两字节归组后共 54 类 |
+| 静态跳转 | 133 个显式目标均落在记录边界 |
+| 零初值 VM | 88 组输入与静态推导逐组相符，返回脚本 2040、3040、4070、5050、6070、7070 |
+| 宿主交互 | 实测指针撤销、暂停恢复、手柄、按键、帧节拍、菜单命令、取消及关闭 |
+
+## 生产包
+
+`.shinki/core-ci.py` 生成锁定 Windows 独立构建的 `cargo.jsonl`。使用同版 CoreKit `tools/core-ci` 的闭包和校验工具，解析许可时传 `--about-config .shinki/about.toml`。FFmpeg 是外部运行时依赖，不随包分发。未发布正式版本。
+
+## 许可
+
+自有代码采用 [GPL-3.0-only](LICENSE)。ABI 和会话代码部分改编自 [ShinkiEMU Tilefix](https://github.com/Project-Shinkirou/ShinkiEMU/tree/main/Source/Examples/shinki-emu-tilefix)，保留 MIT OR Apache-2.0 标识。资源读取复用 [knife-core](https://github.com/WorkingWarrior/knife) 的 MZP/MZX 和 [RoukakuEngine](https://github.com/Project-Shinkirou/RoukakuEngine) 的媒体库；未使用 HD 虚拟机。第三方组件保留原许可。

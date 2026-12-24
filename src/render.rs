@@ -1,0 +1,357 @@
+//! ULJM-05889 story viewport and DISP_PARTS overlays.
+use crate::{
+    Catalog,
+    font::{self, Glyph, Metrics},
+    images::{self, Images},
+    invalid,
+    layers::{Layer, Stage},
+    parts, table,
+};
+use knife_core::format::mzp::Mzp;
+use roukaku_legacy_media::{composite::Raster, gim::Surface};
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
+
+const WIDTH: usize = 480;
+const HEIGHT: usize = 270;
+const WHITE: [u8; 4] = [255; 4];
+
+fn raster(surface: &Surface) -> io::Result<Raster<'_>> {
+    Raster::new(&surface.pixels, surface.width, surface.height)
+        .ok_or_else(|| invalid("invalid scene raster"))
+}
+
+struct Artwork {
+    frame: Surface,
+    window: Surface,
+    name: Surface,
+    choices: [Surface; 2],
+    cursor: Surface,
+}
+
+impl Artwork {
+    fn load(catalog: &Catalog, archive: &mut File) -> io::Result<Self> {
+        let member = catalog
+            .lookup_05889(b"DISP_PARTS.MRG")
+            .and_then(|i| catalog.all.get(i))
+            .filter(|m| m.length <= 16 << 20)
+            .ok_or_else(|| invalid("missing or oversized DISP_PARTS"))?;
+        let mut data = vec![0; member.length as usize];
+        member.reader(archive)?.read_exact(&mut data)?;
+        let atlas = Mzp::new(&data).map_err(|_| invalid("invalid DISP_PARTS"))?;
+        let load = |i| {
+            images::decode(
+                atlas
+                    .get(i)
+                    .ok_or_else(|| invalid("missing display part"))?,
+            )
+        };
+        Ok(Self {
+            frame: load(28)?,
+            window: load(4)?,
+            name: load(5)?,
+            choices: [load(9)?, load(10)?],
+            cursor: load(11)?,
+        })
+    }
+}
+
+struct Scene {
+    background: i16,
+    layers: [Layer; 32],
+    scroll: [i16; 2],
+    cell: usize,
+    pixels: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Textures {
+    background: Option<(i16, Surface)>,
+    stands: [Option<(usize, images::Stand)>; 32],
+}
+
+pub struct Renderer {
+    font: Vec<Surface>,
+    art: Option<Artwork>,
+    scene: Option<Scene>,
+    cell: usize,
+    textures: Textures,
+}
+
+impl Renderer {
+    pub(crate) fn font(&self) -> &[Surface] {
+        &self.font
+    }
+
+    pub fn new(root: &Path) -> io::Result<Self> {
+        let mut font = parts::parts(&table(&root.join(font::BANKS[0]))?)?;
+        // Font banks store seven-bit coverage; keep the raw PARTS reader lossless.
+        for page in &mut font {
+            for alpha in page.pixels.iter_mut().skip(3).step_by(4) {
+                *alpha = alpha.saturating_mul(2);
+            }
+        }
+        Ok(Self {
+            font,
+            art: None,
+            scene: None,
+            textures: Textures::default(),
+            cell: 0,
+        })
+    }
+
+    /// The player owns animation time, including pause and skip.
+    pub fn set_animation_cell(&mut self, cell: usize) {
+        self.cell = cell;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        catalog: &Catalog,
+        archive: &mut File,
+        background: i16,
+        stage: &Stage,
+        speaker: &[u8],
+        text: &[u8],
+        choices: &[Vec<u8>],
+        selected: usize,
+    ) -> io::Result<Vec<u8>> {
+        if self.art.is_none() {
+            self.art = Some(Artwork::load(catalog, archive)?);
+        }
+        let art = self.art.as_ref().unwrap();
+        if self.scene.as_ref().is_none_or(|s| {
+            s.background != background
+                || s.layers != stage.layers
+                || s.scroll != stage.scroll
+                || s.cell != self.cell
+        }) {
+            let mut pixels = compose(
+                catalog,
+                archive,
+                background,
+                stage,
+                self.cell,
+                &mut self.textures,
+            )?;
+            // The native PSP textures are 272 rows high; the host sees the middle 270.
+            raster(&art.frame)?.modulated_region(
+                &mut pixels,
+                WIDTH,
+                (0, -1),
+                [0, 0, 480, 272],
+                WHITE,
+            );
+            self.scene = Some(Scene {
+                background,
+                layers: stage.layers,
+                scroll: stage.scroll,
+                cell: self.cell,
+                pixels,
+            });
+        }
+        let mut pixels = self.scene.as_ref().unwrap().pixels.clone();
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            font: &self.font,
+        };
+        if !text.is_empty() || !speaker.is_empty() {
+            canvas.overlay(&art.window, 0, 147, 128)?;
+            if !speaker.is_empty() {
+                canvas.overlay(&art.name, 0, 154, 128)?;
+                canvas.line(speaker, Metrics::NAME, Some(32.0), 163)?;
+            }
+            let mut y = 199;
+            let mut start = 0;
+            let mut i = 0;
+            while i < text.len() && text[i] != 0 {
+                if matches!(text[i], b'^' | b'\n' | b'\r') {
+                    canvas.line(&text[start..i], Metrics::DIALOGUE, Some(9.0), y)?;
+                    y += 22;
+                    i += if text[i..].starts_with(b"\r\n") { 2 } else { 1 };
+                    start = i;
+                } else {
+                    // A Shift-JIS trail byte can itself be '^'.
+                    i += font::glyph(&text[i..])?.unwrap().bytes;
+                }
+            }
+            canvas.line(&text[start..i], Metrics::DIALOGUE, Some(9.0), y)?;
+            if choices.is_empty() {
+                raster(&art.cursor)?.sprite(
+                    canvas.pixels,
+                    WIDTH,
+                    [0, 0, 32, 32],
+                    [445 * 16, 242 * 16, 24 * 16, 24 * 16],
+                    WHITE,
+                );
+            }
+        }
+        if !choices.is_empty() {
+            if selected >= choices.len() || choices.len() > HEIGHT / 30 {
+                return Err(invalid("invalid choice layout"));
+            }
+            let step = 40.min(HEIGHT / choices.len()) as i32;
+            let top = (HEIGHT as i32 - choices.len() as i32 * step) / 2;
+            for (i, choice) in choices.iter().enumerate() {
+                let y = top + i as i32 * step;
+                let plate = &art.choices[usize::from(selected == i)];
+                raster(plate)?.sprite(
+                    canvas.pixels,
+                    WIDTH,
+                    [0, 0, 448, 40],
+                    [16 * 16, y * 16, 448 * 16, step * 16],
+                    WHITE,
+                );
+                canvas.line(choice, Metrics::DIALOGUE, None, y + (step - 17) / 2)?;
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+fn compose(
+    catalog: &Catalog,
+    archive: &mut File,
+    background: i16,
+    stage: &Stage,
+    cell: usize,
+    textures: &mut Textures,
+) -> io::Result<Vec<u8>> {
+    // Motion invalidates the composite every frame, not the decoded MZPs.
+    let mut images = None;
+    if background == -1 {
+        textures.background = None;
+    } else if textures
+        .background
+        .as_ref()
+        .is_none_or(|(id, _)| *id != background)
+    {
+        let index = Images::new(catalog)?;
+        textures.background = Some((background, index.background(archive, background)?));
+        images = Some(index);
+    }
+    let mut pixels = vec![255; WIDTH * HEIGHT * 4];
+    if let Some((_, bg)) = &textures.background {
+        let width = bg.width.min(480);
+        let height = width * 3 / 4;
+        if height == 0 || height > bg.height {
+            return Err(invalid("invalid story background extent"));
+        }
+        let [sx, sy] = stage.scroll;
+        raster(bg)?.sprite(
+            &mut pixels,
+            WIDTH,
+            [0, 0, bg.width as i32, bg.height as i32],
+            [
+                60 * 16 + i32::from(sx) * 9,
+                -16 + i32::from(sy) * 272 / 30,
+                bg.width as i32 * 360 * 16 / width as i32,
+                bg.height as i32 * 272 * 16 / height as i32,
+            ],
+            WHITE,
+        );
+    }
+    for (layer, cached) in stage.layers.iter().zip(&mut textures.stands) {
+        let Some(member) = layer.member else {
+            *cached = None;
+            continue;
+        };
+        if layer.alpha == 0 {
+            continue;
+        }
+        let tint = [255, 255, 255, layer.alpha];
+        let name = catalog
+            .names
+            .get(member)
+            .ok_or_else(|| invalid("unknown stand ordinal"))?;
+        if cached.as_ref().is_none_or(|(id, _)| *id != member) {
+            if images.is_none() {
+                images = Some(Images::new(catalog)?);
+            }
+            let index = images.as_ref().unwrap();
+            *cached = Some((member, index.stand(archive, name)?));
+        }
+        let stand = &cached.as_ref().unwrap().1;
+        // STPS has already converted script coordinates into a 640 x 480 space.
+        let x = 60 * 16 + i32::from(layer.x) * 9;
+        let y = -16 + i32::from(layer.y) * 272 / 30;
+        let fg = &stand.foreground;
+        if name == b"ANIM_BG_IMG03.MZP" {
+            // Fourteen 64-row cells; the single-line cells occupy the upper half.
+            if (fg.width, fg.height) != (416, 896) || cell >= 14 {
+                return Err(invalid("invalid prologue animation cell"));
+            }
+            let h = if matches!(cell, 7 | 13) { 52 } else { 26 };
+            raster(fg)?.sprite(
+                &mut pixels,
+                WIDTH,
+                [0, cell as i32 * 64, 416, h],
+                [x + 21 * 16, y + 137 * 16 - h * 6, 416 * 12, h * 12],
+                tint,
+            );
+        } else {
+            for part in stand.body.iter().chain(std::iter::once(fg)) {
+                let (w, h) = (part.width as i32, part.height as i32);
+                raster(part)?.sprite(
+                    &mut pixels,
+                    WIDTH,
+                    [0, 0, w, h],
+                    [x, y, w * 12, h * 272 * 16 / 360],
+                    tint,
+                );
+            }
+        }
+    }
+    Ok(pixels)
+}
+
+struct Canvas<'a> {
+    pixels: &'a mut [u8],
+    font: &'a [Surface],
+}
+
+impl Canvas<'_> {
+    fn overlay(&mut self, surface: &Surface, x: i32, y: i32, opacity: u8) -> io::Result<()> {
+        raster(surface)?.modulated_region(
+            self.pixels,
+            WIDTH,
+            (x, y),
+            [0, 0, surface.width, surface.height],
+            [255, 255, 255, opacity],
+        );
+        Ok(())
+    }
+
+    fn line(&mut self, text: &[u8], metrics: Metrics, left: Option<f32>, y: i32) -> io::Result<()> {
+        let scale = 0.75;
+        let x = match left {
+            Some(x) => x,
+            None => (WIDTH as f32 - metrics.layout(text, 0.0, |_, _| Ok(()))? * scale) / 2.0,
+        };
+        metrics.layout(text, 0.0, |g, pen| {
+            let page = self
+                .font
+                .get(g.page)
+                .ok_or_else(|| invalid("missing font page"))?;
+            g.row(self.font, Glyph::HEIGHT - 1)?;
+            raster(page)?.sprite(
+                self.pixels,
+                WIDTH,
+                [g.u as i32, g.v as i32, g.width as i32, Glyph::HEIGHT as i32],
+                [
+                    ((x + pen * scale) * 16.0).round() as i32,
+                    y * 16,
+                    (g.width as f32 * metrics.scale_x * 12.0).round() as i32,
+                    (Glyph::HEIGHT as f32 * metrics.scale_y * 12.0).round() as i32,
+                ],
+                WHITE,
+            );
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
