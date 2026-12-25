@@ -1,6 +1,6 @@
 [package]
 name = "hunex-ps"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 license = "GPL-3.0-only"
@@ -12,6 +12,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 dynamic-plugin-export = []
+portable-media = []
 
 [build-dependencies]
 shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
@@ -19,6 +20,8 @@ shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreK
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
+libatrac = "=0.1.1"
+rust_h264 = "=0.6.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 kira = { version = "=0.12.5", default-features = false }

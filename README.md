@@ -1,4 +1,4 @@
-# HuneX PS
+# Shinki HuneX PS
 
 **兼容性：`playable`（可玩）** · ULJM-05889 日版 1.00 · Windows x64
 
@@ -12,7 +12,7 @@ ShinkiEMU ABI v4 原生 PSP 核心。静态审计通过，六条代表路线已�
 
 ## 本地运行
 
-使用 Rust 2024、Windows MSVC x64、Python 3.11+ 和支持 ATRAC3plus、H.264 的 FFmpeg。运行时资源目录为包含 `allpac.hed`、`parts.hed` 等文件的 `USRDIR`，`INSDIR/ALLPAC.MRG` 放在同级，或按 Manager 扁平导入布局放在资源根下。
+使用 Rust 2024 和 Python 3.11+。桌面端默认使用支持 ATRAC3plus、H.264 的 FFmpeg。运行时资源目录为包含 `allpac.hed`、`parts.hed` 等文件的 `USRDIR`，`INSDIR/ALLPAC.MRG` 放在同级，或按 Manager 扁平导入布局放在资源根下。
 
 - **读取原版加密 `ALLPAC.MRG`**：使用本仓库自带的提取工具从自备同版明文 ELF 生成私有 `key.toml`，将其放到游戏目录根或 `USRDIR` 下（或在 Manager 核心设置中通过 `key_file` 选择），核心运行时按需内存解密并通过 `allpac.cpk` 校验完整性，不改写原始文件。
 - **读取明文 `ALLPAC.MRG`**：自动识别明文头部，无需提供 `key.toml`。
@@ -52,7 +52,15 @@ cargo run --locked --release --example audit_vm -- $usrdir
 
 ## 生产包与 CI
 
-仓库已接入 ShinkiEMU CoreKit（`d6606c3`）标准工作流 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，通过 `.shinki/core-ci.py`、`shinki-emu-core-closure`（`--about-config .shinki/about.toml`）、`stage_core.py`、`verify_core_asset.py` 与 `core-publish.yml` 构建并发布 Windows x64 独立核心包。FFmpeg 是外部运行时依赖，不随包分发。
+仓库通过 [CoreKit 标准工作流](.github/workflows/ci.yml) 调用 .shinki/core-ci.py，使用锁定的 Cargo 依赖、依赖闭包、包校验和统一发布流程。发布目标为 Windows x64、Linux x64、macOS arm64 和 x64、Android arm64 和 x64 的独立核心包，以及 iOS arm64 和 OpenHarmony arm64 的组装输入。后两者需要另外组装到 Manager 并签名。构建成功不代表设备运行验证通过。
+
+桌面版使用 SHINKI_EMU_FFMPEG 指向外部播放器。移动端在进程内使用 rust_h264 和 libatrac 解码 PSP 影片、音乐和语音。可在桌面构建中使用 portable-media 特性验证相同的解码路径。Web 端尚缺文件系统、线程和宿主适配。
+
+```powershell
+cargo test --locked --lib --features portable-media
+$env:HUNEX_TEST_MOVIE = Join-Path $game 'USRDIR/MOVIE/logo.pmf'
+cargo test --locked --lib --features portable-media decodes_psp_movie -- --ignored --nocapture
+```
 
 ## 许可
 

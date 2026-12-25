@@ -2,8 +2,13 @@
 #[allow(unsafe_code)]
 mod core;
 pub use core::hunex_query;
-mod profile;
 pub mod game;
+mod profile;
+const PORTABLE_MEDIA: bool = cfg!(portable_media);
+#[cfg(portable_media)]
+mod media;
+#[cfg(not(portable_media))]
+use shinki_emu_playback::ffmpeg as media;
 mod movie;
 mod player;
 mod render;
@@ -259,5 +264,5 @@ mod tests {
         assert!(voice_wave(b"LV\x03\0\0\x09\0MZX0\xff\xff\xff\xff").is_err());
     }
 }
-pub mod script;
 pub mod scene;
+pub mod script;

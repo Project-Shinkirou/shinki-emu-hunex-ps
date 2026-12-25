@@ -96,7 +96,7 @@ fn descriptor() -> abi::Descriptor {
         format_count: 1,
         configuration: CONFIG_FIELDS.0.as_ptr(),
         configuration_count: CONFIG_FIELDS.0.len(),
-        display_name: abi::Bytes::from_static(b"HuneX PS"),
+        display_name: abi::Bytes::from_static(b"Shinki HuneX PS"),
         family_name: abi::Bytes::from_static(b"HuneX PS"),
         render: abi::RenderExtentSupport::default(),
     }

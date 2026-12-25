@@ -1,4 +1,5 @@
 //! Session-paced audio. Kira renders into the host buffer; no device backend is opened.
+use crate::media::{self, Input, Output};
 use crate::{Catalog, Member, banks, invalid, scene::Bgm, voice_wave};
 use kira::{
     AudioManager, AudioManagerSettings, Frame, Tween,
@@ -10,7 +11,6 @@ use kira::{
     },
 };
 use roukaku_legacy_media::cri;
-use shinki_emu_playback::ffmpeg::{self, Input, Output};
 use shinki_emu_sdk::{
     host_audio::HostAudioSink,
     runtime::{AudioSink, PcmFormat, PcmFormatSpec},
@@ -283,14 +283,14 @@ impl Sound {
     }
 
     fn atrac(&self, wave: &mut [u8], payload: usize) -> io::Result<StaticSoundData> {
-        if !self.ffmpeg.is_absolute() || !self.ffmpeg.is_file() {
+        if !crate::PORTABLE_MEDIA && (!self.ffmpeg.is_absolute() || !self.ffmpeg.is_file()) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "ATRAC playback requires an absolute FFmpeg executable path",
             ));
         }
         let (oma, skip, samples) = oma_stream(wave, payload)?;
-        ffmpeg::decode(
+        media::decode(
             &self.ffmpeg,
             Input::Oma,
             oma,

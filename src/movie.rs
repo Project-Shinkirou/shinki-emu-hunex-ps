@@ -1,9 +1,9 @@
 //! ULJM05889 movie actions. Only the session thread writes host audio. While a
 //! movie owns the output, the ordinary mixer and the script are suspended.
 use crate::invalid;
+use crate::media::{self, Input, Output};
 use roukaku_legacy_media::{frames, psmf};
 use shinki_emu_formats::psp::{Button, SCREEN_SIZE};
-use shinki_emu_playback::ffmpeg::{self, Input, Output};
 use shinki_emu_sdk::{host_audio::HostAudioSink, runtime::AudioSink};
 use std::{
     fs::File,
@@ -93,7 +93,7 @@ impl Pipe {
         let worker = thread::Builder::new()
             .name("hunex-pmf".into())
             .spawn(move || {
-                ffmpeg::decode(&exe, input, &data, output, &stop, |source| {
+                media::decode(&exe, input, &data, output, &stop, |source| {
                     // Move the PCM origin before packetization, even when the
                     // offset crosses a 60 Hz packet boundary.
                     let trim = shift.min(0).unsigned_abs() * 4;
@@ -194,15 +194,19 @@ struct Playing {
 
 impl Movie {
     pub fn start(root: &Path, clip: Clip, sink: Option<Arc<HostAudioSink>>) -> io::Result<Self> {
-        let exe = std::env::var_os("SHINKI_EMU_FFMPEG")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_file())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "PMF requires an absolute SHINKI_EMU_FFMPEG path",
-                )
-            })?;
+        let exe = if crate::PORTABLE_MEDIA {
+            PathBuf::new()
+        } else {
+            std::env::var_os("SHINKI_EMU_FFMPEG")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute() && p.is_file())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "PMF requires an absolute SHINKI_EMU_FFMPEG path",
+                    )
+                })?
+        };
         let mut file = File::open(root.join("MOVIE").join(clip.file))?;
         let size = file.metadata()?.len();
         if size > 64 << 20 {

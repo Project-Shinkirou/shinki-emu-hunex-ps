@@ -1,2 +1,9 @@
 repo = "https://github.com/Project-Shinkirou/shinki-emu-hunex-ps"
 plugin_id = "shinki.emu.hunex-ps"
+
+[ohos]
+producer = "hunex-ps"
+library_package = "hunex-ps"
+
+[ohos.targets]
+aarch64-unknown-linux-ohos = { soname = "libshinki_emu_hunex_ps.so", workflow = true }

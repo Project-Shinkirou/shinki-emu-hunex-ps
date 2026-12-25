@@ -519,13 +519,15 @@ checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "hunex-ps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "crc32fast",
  "kira",
  "knife-core",
+ "libatrac",
  "roukaku-legacy-media",
+ "rust_h264",
  "serde",
  "serde_json",
  "shinki-emu-abi",
@@ -902,6 +904,12 @@ dependencies = [
  "memmap2",
  "tracing",
 ]
+
+[[package]]
+name = "libatrac"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26f692960e9ea6a1dd5967f0fb50f6aeba2037b73ca7bccc14a2f3e557914176"
 
 [[package]]
 name = "libc"
@@ -1328,6 +1336,12 @@ name = "rtrb"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
+
+[[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
 
 [[package]]
 name = "rustc-demangle"
