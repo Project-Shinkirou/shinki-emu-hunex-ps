@@ -16,6 +16,7 @@ pub const IDS: [i16; 55] = [
 
 pub struct Game {
     pub root: PathBuf,
+    pub(crate) game_dir: PathBuf,
     pub catalog: Catalog,
     pub archive: AllpacArchive,
     pub scenes: Vec<Vec<u8>>,
@@ -116,6 +117,7 @@ impl Game {
         }
         Ok(Self {
             root,
+            game_dir: path.to_owned(),
             catalog,
             archive,
             scenes,

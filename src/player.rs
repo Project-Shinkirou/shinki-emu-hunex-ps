@@ -18,7 +18,9 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[derive(PartialEq, Eq, Default)]
+mod saves;
+
+#[derive(PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 enum Screen {
     #[default]
     Logo,
@@ -36,7 +38,7 @@ enum Screen {
     SkippableTimer(u32),
     Voice,
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct View {
     screen: Screen,
     selected: usize,
@@ -47,8 +49,10 @@ struct View {
     text: Vec<u8>,
     page_finished: bool,
     save_title: Vec<u8>,
-    checkpoint: Option<(Vec<u8>, Option<i16>)>,
+    #[serde(skip)]
+    checkpoint: bool,
     position: Option<ReadPosition>,
+    #[serde(skip)]
     read: Vec<u8>,
     cell: usize,
     voice: Option<u32>,
@@ -72,6 +76,7 @@ pub struct Player<'a> {
     title: Title,
     splash: Option<(usize, u16, Vec<u8>)>,
     menu: crate::story_menu::StoryMenu,
+    saves: saves::Store,
     notice: Option<&'static [u8]>,
     renderer: Renderer,
     sound: Option<Sound>,
@@ -123,7 +128,7 @@ impl<'a> Player<'a> {
         } else {
             None
         };
-        Ok(Self {
+        let mut player = Self {
             game,
             calendar: None,
             movie: Some(logo),
@@ -133,6 +138,7 @@ impl<'a> Player<'a> {
             archive,
             title,
             menu,
+            saves: saves::Store::new(game),
             renderer,
             sound,
             images: Images::new(&game.catalog)?,
@@ -148,7 +154,9 @@ impl<'a> Player<'a> {
             },
             dirty: true,
             notice: None,
-        })
+        };
+        player.restore_system_on_start();
+        Ok(player)
     }
     fn menu_active(&self) -> bool {
         self.notice.is_some() || self.menu.controller.screen() != crate::menu::Screen::Story
@@ -174,9 +182,14 @@ impl<'a> Player<'a> {
             }
             Screen::Title => {
                 match self.view.selected {
-                    1 => self.menu.controller = crate::menu::Controller::continue_game(0).unwrap(),
+                    1 => {
+                        self.menu.controller = crate::menu::Controller::continue_game(0).unwrap();
+                        self.refresh_slots();
+                    }
                     2 => self.notice = Some(b"Settings unavailable"),
-                    3 => self.notice = Some(b"PSP profile unavailable"),
+                    3 => {
+                        self.menu.controller = crate::menu::Controller::confirm_title_load();
+                    }
                     4 => self.notice = Some(b"Reading the local game folder"),
                     _ => return Err(invalid("invalid title selection")),
                 }
@@ -251,6 +264,13 @@ impl<'a> Player<'a> {
             return Ok(());
         }
         let pressed = |b: Button| pad.pressed & b as u32 != 0;
+        if self.notice.is_some() {
+            if pressed(Button::Circle) || pressed(Button::Cross) {
+                self.notice = None;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
         if matches!(self.view.screen, Screen::Standby(_)) {
             if pressed(Button::Start) {
                 self.advance()?;
@@ -265,13 +285,6 @@ impl<'a> Player<'a> {
             }
             return Ok(());
         }
-        if self.notice.is_some() {
-            if pressed(Button::Circle) || pressed(Button::Cross) {
-                self.notice = None;
-                self.dirty = true;
-            }
-            return Ok(());
-        }
         if self.view.screen == Screen::Title
             && pressed(Button::Cross)
             && matches!(
@@ -283,16 +296,29 @@ impl<'a> Player<'a> {
             self.dirty = true;
             return Ok(());
         }
-        if self.menu_active() || (pressed(Button::Triangle) && self.can_advance()) {
-            match self.menu.press(pad, |_| false) {
-                crate::menu::Outcome::Changed => self.dirty = true,
-                crate::menu::Outcome::Submit(request) => {
-                    // Do not acknowledge a write without a PSP profile backend.
-                    self.menu.controller.abort(request);
-                    self.notice = Some(b"PSP save unavailable. No write made.");
+        if self.menu_active()
+            || (pressed(Button::Triangle)
+                && (self.can_advance() || matches!(self.view.screen, Screen::Selecting(_))))
+        {
+            let previous = self.menu.controller.screen();
+            let previous_page = self.menu.page;
+            match self.menu.press(pad) {
+                crate::menu::Outcome::Changed => {
+                    if matches!(
+                        self.menu.controller.screen(),
+                        crate::menu::Screen::Slots { .. }
+                    ) && (previous_page != self.menu.page
+                        || !matches!(previous, crate::menu::Screen::Slots { .. }))
+                    {
+                        self.refresh_slots();
+                    }
                     self.dirty = true;
                 }
+                crate::menu::Outcome::Submit(request) => self.submit(request),
                 crate::menu::Outcome::Unknown | crate::menu::Outcome::Idle => {}
+            }
+            if self.menu.controller.screen() == crate::menu::Screen::TitleSystemLoad {
+                self.menu.controller = crate::menu::Controller::story();
             }
             return Ok(());
         }
@@ -606,9 +632,7 @@ impl<'a> Player<'a> {
                         view.save_title.clear();
                         view.save_title.extend_from_slice(text);
                     }
-                    Event::AutoSave { parameter } => {
-                        view.checkpoint = Some((view.save_title.clone(), parameter));
-                    }
+                    Event::AutoSave { .. } => view.checkpoint = true,
                     Event::FadeBarrier { .. } => view.screen = Screen::Timer(1),
                     Event::Background(_) => view.stage.reset_scroll(),
                     Event::Fallthrough(_) => {}
@@ -641,8 +665,18 @@ impl<'a> Player<'a> {
                 }
                 Ok(())
             })?;
-        self.dirty |=
-            self.calendar.is_some() || view.screen != Screen::Running || view.stage.busy();
+        if view.checkpoint
+            && matches!(
+                view.screen,
+                Screen::Selecting(_) | Screen::Text | Screen::Animation { .. }
+            )
+        {
+            view.checkpoint = false;
+            self.autosave();
+        }
+        self.dirty |= self.calendar.is_some()
+            || self.view.screen != Screen::Running
+            || self.view.stage.busy();
         Ok(())
     }
     pub fn draw(&mut self) -> io::Result<Vec<u8>> {

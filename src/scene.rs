@@ -30,7 +30,7 @@ pub fn decode_scene(data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadPosition {
     pub group: u16,
     pub line: u8,
@@ -156,7 +156,7 @@ pub enum Event<'a> {
 }
 
 /// Eight halfword values fit between the SELR value table and its count.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Choices {
     values: [i16; 8],
     count: usize,
@@ -166,6 +166,14 @@ pub struct Choices {
 }
 
 impl Choices {
+    pub(crate) fn valid_snapshot(&self, rows: usize) -> bool {
+        self.count == rows
+            && rows <= self.values.len()
+            && self.showing == (rows != 0)
+            && self.history.is_none_or(|i| i < 256)
+            && matches!(self.destination, None | Some((b'F' | b'G', 0..=999)))
+    }
+
     /// Apply only after presentation accepts the row or prompt.
     pub fn register(&mut self, value: i16) -> io::Result<()> {
         if self.showing || self.count == self.values.len() {

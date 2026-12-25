@@ -32,6 +32,18 @@ pub struct Controller {
     from_title: bool,
 }
 impl Controller {
+    pub(crate) fn from_title(&self) -> bool {
+        self.from_title
+    }
+
+    pub(crate) fn confirm_title_load() -> Self {
+        Self {
+            screen: Screen::Confirm(Request::LoadSystem),
+            confirm: Some(Confirmation::open(Prompt::LoadSystem)),
+            from_title: true,
+        }
+    }
+
     pub fn title_system_load() -> Self {
         Self {
             screen: Screen::TitleSystemLoad,

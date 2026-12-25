@@ -112,14 +112,43 @@ impl Sound {
 
     /// Fade duration is in milliseconds, after the VM's argument scaling.
     pub fn music(&mut self, c: &Catalog, track: i16, fade: i16) -> io::Result<()> {
+        self.start_music(c, track, fade, 0.0)
+    }
+
+    pub(crate) fn music_position(&self) -> f64 {
+        self.music.as_ref().map_or(0.0, StaticSoundHandle::position)
+    }
+
+    pub(crate) fn resume_music(
+        &mut self,
+        c: &Catalog,
+        track: i16,
+        position: f64,
+    ) -> io::Result<()> {
+        self.start_music(c, track, 0, position)?;
+        self.stop_voice();
+        for channel in 0..self.effects.len() {
+            self.stop_effect(channel, 0);
+        }
+        Ok(())
+    }
+
+    fn start_music(&mut self, c: &Catalog, track: i16, fade: i16, position: f64) -> io::Result<()> {
         let bgm = Bgm { track, volume: 255 };
         let Some((mut wave, timing)) = bgm.load(c, &mut self.bgm)? else {
             self.stop(fade);
             return Ok(());
         };
+        if !position.is_finite()
+            || position < 0.0
+            || position > f64::from(timing.samples) / f64::from(timing.rate)
+        {
+            return Err(invalid("invalid music position"));
+        }
         let region = timing.loop_region;
         let data = self
             .atrac(&mut wave, 164)?
+            .start_position(position)
             .loop_region(Samples(region.start as usize)..Samples(region.end as usize))
             .fade_in_tween((fade > 0).then(|| tween(fade)));
         let next = self.mixer.play(data).map_err(io::Error::other)?;

@@ -27,6 +27,8 @@ const HINTS: [&[u8]; 7] = [
 
 pub struct StoryMenu {
     pub controller: Controller,
+    pub page: usize,
+    pub entries: [Option<Vec<u8>>; 8],
     menu: [Surface; 2],
     save: [Surface; 10],
     hint: Surface,
@@ -75,6 +77,8 @@ impl StoryMenu {
         let mut image = |name: &[u8]| images::read_allpac_image(archive, catalog, ordinal(name)?);
         Ok(Self {
             controller: Controller::story(),
+            page: 0,
+            entries: Default::default(),
             menu,
             save,
             hint: part(&display, 20, 256, 22)?,
@@ -85,8 +89,26 @@ impl StoryMenu {
         })
     }
 
-    pub fn press(&mut self, pad: &Pad, occupied: impl FnOnce(usize) -> bool) -> Outcome {
-        self.controller.input(pad, occupied)
+    pub fn press(&mut self, pad: &Pad) -> Outcome {
+        use shinki_emu_formats::psp::Button;
+        if let Screen::Slots { load, .. } = self.controller.screen() {
+            let pages = if load { 10 } else { 9 };
+            if pad.pressed == Button::Left as u32 || pad.pressed == Button::Right as u32 {
+                self.page = (self.page
+                    + if pad.pressed == Button::Left as u32 {
+                        pages - 1
+                    } else {
+                        1
+                    })
+                    % pages;
+                return Outcome::Changed;
+            }
+        }
+        let result = self.controller.input(pad, |i| self.entries[i].is_some());
+        if matches!(self.controller.screen(), Screen::Slots { load: false, .. }) && self.page == 9 {
+            self.page = 0;
+        }
+        result
     }
 
     pub fn notice(&self, frame: &mut [u8], font: &[Surface], text: &[u8]) -> io::Result<()> {
@@ -114,7 +136,10 @@ impl StoryMenu {
                 Request::Save(row) => self.slots(&mut c, false, row)?,
                 Request::Load(row) => self.slots(&mut c, true, row)?,
                 Request::SaveSystem => self.list(&mut c, 3, false)?,
-                Request::LoadSystem => self.list(&mut c, 4, false)?,
+                Request::LoadSystem if !self.controller.from_title() => {
+                    self.list(&mut c, 4, false)?
+                }
+                Request::LoadSystem => {}
             },
         }
         let Some(prompt) = self.controller.prompt() else {
@@ -183,17 +208,26 @@ impl StoryMenu {
                 14,
                 [255, 237, 175, 255],
             )?;
-            c.text(NO_DATA, 37, y + 3, 13, 14, [199, 255, 225, 255])?;
+            let label = self.entries[i].as_deref().unwrap_or(NO_DATA);
+            c.text(label, 40, y + 3, 13, 14, [199, 255, 225, 255])?;
             y += if expanded { 52 } else { 22 };
         }
         c.image(&self.save[8], [47, 238, 396, 29])?;
-        c.sprite(&self.save[9], [0, 80, 40, 40], [59, 240, 30, 25], [255; 4])?;
-        c.sprite(
-            &self.save[9],
-            [40, 0, 440, 40],
-            [89, 240, 330, 25],
-            [255; 4],
-        )
+        for i in 0..10 {
+            let (x, w) = match i {
+                0..=7 => (40 * i, 40),
+                8 => (320, 80),
+                _ => (400, 80),
+            };
+            let v = if self.page == i as usize { 80 } else { 0 };
+            c.sprite(
+                &self.save[9],
+                [x, v, w, 40],
+                [59 + x * 3 / 4, 240, w * 3 / 4, 25],
+                [255; 4],
+            )?;
+        }
+        Ok(())
     }
 
     // WARNING.MZP has fixed rounded corners and a snowflake in the upper right.

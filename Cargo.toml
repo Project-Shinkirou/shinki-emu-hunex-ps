@@ -17,6 +17,9 @@ dynamic-plugin-export = []
 shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
 
 [dependencies]
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 kira = { version = "=0.12.5", default-features = false }
 shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
 shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", default-features = false, features = ["runtime", "storage"] }
@@ -26,3 +29,6 @@ roukaku-legacy-media = { git = "https://github.com/Project-Shinkirou/RoukakuEngi
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 shinki-emu-playback = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+
+[dev-dependencies]
+tempfile = "3"

@@ -182,7 +182,7 @@ pub(crate) fn parse<'a>(cmd: &Command<'a>) -> io::Result<Option<Change<'a>>> {
     }))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Layer {
     pub member: Option<usize>,
     pub x: i16,
@@ -209,7 +209,7 @@ impl Default for Layer {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Motion {
     start: [i16; 2],
     end: [i16; 2],
@@ -250,7 +250,7 @@ impl Motion {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Stage {
     pub layers: [Layer; 32],
     pub scroll: [i16; 2],
