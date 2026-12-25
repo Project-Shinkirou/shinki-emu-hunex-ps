@@ -2,16 +2,13 @@
 #[allow(unsafe_code)]
 mod core;
 pub use core::hunex_query;
-mod animation;
-mod calendar;
+mod profile;
 pub mod game;
 mod movie;
 mod player;
 mod render;
 mod session;
 mod sound;
-mod story_menu;
-mod title;
 
 pub mod allpac;
 pub mod banks;

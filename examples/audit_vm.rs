@@ -1,7 +1,7 @@
 //! Offline VM control-flow audit, not a playthrough. Every path starts at the
 //! first record. Presentation events are counted, not rendered or persisted.
 use shinki_emu_hunex_ps::{
-    game::{Game, IDS},
+    game::Game,
     scene::{Bgm, Choices, Event, Machine},
     script::{Branch, Calls, Pc, Variables},
 };
@@ -17,7 +17,7 @@ fn main() -> io::Result<()> {
     let scripts = game.scripts()?;
     let ctx = Branch {
         scripts: &scripts,
-        ids: &IDS,
+        ids: game.scene_ids,
         blocked: false,
         condition: 0,
     };
@@ -43,8 +43,8 @@ fn main() -> io::Result<()> {
             calls: Calls::default(),
         };
         let mut ordinary = [0; 1200];
-        let mut special = [0; 101];
-        let mut history = [0; 256];
+        let mut special = [0; 256];
+        let mut history = [0; 120];
         let mut choices = Choices::default();
         let mut rows = 0;
         let mut cursor = 0;
@@ -105,7 +105,7 @@ fn main() -> io::Result<()> {
                 if cursor != path.len() {
                     return Err(io::Error::other("unused choice input"));
                 }
-                let id = IDS[pc.script as usize];
+                let id = game.scene_ids[pc.script as usize];
                 *ends.entry(id).or_insert(0usize) += 1;
                 let buttons: String = path.iter().map(|&r| char::from(b'1' + r as u8)).collect();
                 println!("input={buttons} return={id} messages={messages} events={events}");

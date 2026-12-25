@@ -106,6 +106,7 @@ pub enum Event<'a> {
     Effect {
         channel: i16,
         name: &'a [u8],
+        looping: bool,
     },
     Voice {
         immediate: bool,
@@ -170,7 +171,7 @@ impl Choices {
         self.count == rows
             && rows <= self.values.len()
             && self.showing == (rows != 0)
-            && self.history.is_none_or(|i| i < 256)
+            && self.history.is_none_or(|i| i < 120)
             && matches!(self.destination, None | Some((b'F' | b'G', 0..=999)))
     }
 
@@ -368,6 +369,12 @@ impl<'a> Command<'a> {
                     b"SEPL" | b"SEPV" => Event::Effect {
                         channel: index,
                         name: second,
+                        looping: (if self.tag == *b"SEPL" {
+                            third
+                        } else {
+                            fields.next().unwrap_or_default()
+                        })
+                        .starts_with(b"t"),
                     },
                     b"MFAD" => Event::MusicFade(number(third).wrapping_mul(10)),
                     _ => {
@@ -764,6 +771,7 @@ impl Machine {
                     ..
                 } => {}
                 Event::Append { .. }
+                | Event::AutoSave { .. }
                 | Event::BackgroundWait
                 | Event::Shake { .. }
                 | Event::Fade { .. }
@@ -788,7 +796,6 @@ impl Machine {
                 | Event::WindowMode(_)
                 | Event::Fallthrough(_)
                 | Event::SaveTitle(_)
-                | Event::AutoSave { .. }
                 | Event::CloseWindow
                 | Event::RegisterChoice { .. }
                 | Event::Position(_)
@@ -1131,10 +1138,7 @@ mod tests {
     }
 }
 
-// ULJM-05889 tables at 0x247BFC, 0x247C24 and 0x247CE4 up to their -1 markers.
-const WORDS: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 991, 985, 978, 977, 976];
-const FLAGS: [usize; 12] = [998, 997, 996, 994, 981, 992, 988, 987, 986, 984, 975, 973];
-const BYTES: [usize; 12] = [1100, 989, 982, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+use crate::profile::{BYTES, FLAGS, WORDS};
 
 impl Machine {
     /// Leave variables outside the slot's three tables intact.
@@ -1361,6 +1365,15 @@ fn save_and_fade_requests_respect_branch_and_commit_order() {
         Event::FadeBarrier { variable: 981 },
     ]
     .into_iter();
+    m.run_slice(&ctx, bytes, &mut vars, &[], |event| {
+        assert_eq!(Some(event), expected.next());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        &bytes[m.pc.offset as usize..],
+        b"_WCOF();_FADB();_FADG();_MSTP();"
+    );
     m.run_slice(&ctx, bytes, &mut vars, &[], |event| {
         assert_eq!(Some(event), expected.next());
         Ok(())

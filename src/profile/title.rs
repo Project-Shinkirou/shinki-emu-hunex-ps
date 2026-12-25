@@ -60,13 +60,7 @@ impl Title {
             let image = part(index, w, h)?;
             roukaku_legacy_media::composite::Raster::new(&image.pixels, w, h)
                 .ok_or_else(|| invalid("invalid title artwork"))?
-                .modulated_region(
-                    &mut prompt,
-                    WIDTH,
-                    (x, y),
-                    [0, 0, w, h],
-                    [255; 4],
-                );
+                .modulated_region(&mut prompt, WIDTH, (x, y), [0, 0, w, h], [255; 4]);
         }
         Ok(Self {
             background,

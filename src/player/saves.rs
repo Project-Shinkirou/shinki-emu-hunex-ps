@@ -1,23 +1,26 @@
 //! Native HuneX PS saves. Never open PSP SAVEDATA or use paths from a slot.
 use super::*;
 use crate::menu::Request;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use shinki_emu_sdk::storage;
-use std::{
-    fs,
-    io::Read,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, io::Read};
+mod layout;
+use layout::Image;
 
 const MAGIC: &[u8; 8] = b"HXPS\x01\0\0\0";
 const LIMIT: usize = 512 * 1024;
+const QUICK: usize = 64;
 const AUTO: usize = 72;
 const SYSTEM: usize = 80;
+const IMAGE: usize = SYSTEM + 1;
 
 pub(super) struct Store {
     root: PathBuf,
+    game_id: String,
+    legacy: Option<String>,
     scripts: u32,
     lengths: Vec<u32>,
+    pub(super) cursor: (usize, usize),
 }
 
 fn linked(meta: &fs::Metadata) -> bool {
@@ -32,29 +35,86 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
+// Old builds wrote all slots to one disc-code directory, even for flattened
+// games. Only read a unique matching namespace. Never migrate or rewrite it.
+fn legacy_namespace(root: &std::path::Path, scripts: u32) -> Option<String> {
+    let mut dir = root.to_owned();
+    for part in [".shinki", "hunex-ps"] {
+        dir.push(part);
+        let info = dir.symlink_metadata().ok()?;
+        if linked(&info) || !info.is_dir() {
+            return None;
+        }
+    }
+    let mut found = None;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !crate::save_meta::disc_code(&id) {
+            continue;
+        }
+        let meta = entry.path().symlink_metadata().ok()?;
+        if linked(&meta) || !meta.is_dir() {
+            continue;
+        }
+        for slot in 0..=SYSTEM {
+            let name = if slot == SYSTEM {
+                String::from("system.hxs")
+            } else {
+                format!("slot-{:02}.hxs", slot + 1)
+            };
+            let path = entry.path().join(name);
+            if !path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && !linked(&m))
+            {
+                continue;
+            }
+            let mut header = [0; 16];
+            if fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .is_ok()
+                && &header[..8] == MAGIC
+                && header[8..12] == scripts.to_le_bytes()
+                && header[12..] == (slot as u32).to_le_bytes()
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(id);
+                break;
+            }
+        }
+    }
+    found
+}
+
 impl Store {
     pub(super) fn new(game: &Game) -> Self {
-        let mut hash = crc32fast::Hasher::new();
-        let lengths = game
-            .scenes
-            .iter()
-            .map(|s| {
-                let len = s.len() as u32;
-                hash.update(&len.to_le_bytes());
-                hash.update(s);
-                len
-            })
-            .collect();
+        let lengths = game.scenes.iter().map(|s| s.len() as u32).collect();
         Self {
             root: game.game_dir.clone(),
-            scripts: hash.finalize(),
+            game_id: game.game_id.clone(),
+            legacy: if game.game_id.starts_with("HXPS-") {
+                legacy_namespace(&game.game_dir, game.script_crc)
+            } else {
+                None
+            },
+            cursor: (0, 0),
+            scripts: game.script_crc,
             lengths,
         }
     }
 
     fn path(&self, slot: usize, create: bool) -> io::Result<PathBuf> {
+        self.path_for(&self.game_id, slot, create)
+    }
+
+    fn path_for(&self, id: &str, slot: usize, create: bool) -> io::Result<PathBuf> {
         let mut dir = self.root.clone();
-        for part in [".shinki", "hunex-ps", "ULJM05889"] {
+        for part in [".shinki", "hunex-ps", id] {
             dir.push(part);
             if create
                 && let Err(e) = fs::create_dir(&dir)
@@ -68,6 +128,7 @@ impl Store {
             }
         }
         match slot {
+            IMAGE => dir.push(format!("memory-{:08X}.bin", self.scripts)),
             SYSTEM => dir.push("system.hxs"),
             0..SYSTEM => dir.push(format!("slot-{:02}.hxs", slot + 1)),
             _ => return Err(invalid("invalid slot")),
@@ -76,8 +137,16 @@ impl Store {
     }
 
     fn read<T: DeserializeOwned>(&self, slot: usize) -> io::Result<T> {
-        let path = self.path(slot, false)?;
-        let info = path.symlink_metadata()?;
+        let current = self
+            .path(slot, false)
+            .and_then(|p| Ok((p.symlink_metadata()?, p)));
+        let (info, path) = match (current, self.legacy.as_deref()) {
+            (Err(err), Some(id)) if err.kind() == io::ErrorKind::NotFound => {
+                let path = self.path_for(id, slot, false)?;
+                (path.symlink_metadata()?, path)
+            }
+            (result, _) => result?,
+        };
         if linked(&info) || !info.is_file() || !(20..=LIMIT as u64).contains(&info.len()) {
             return Err(invalid("invalid save file"));
         }
@@ -96,7 +165,44 @@ impl Store {
         Ok(serde_json::from_slice(&data[20..])?)
     }
 
-    fn write(&self, slot: usize, value: &impl Serialize, replace: bool) -> io::Result<()> {
+    fn image(&self) -> io::Result<Option<Image>> {
+        let result = self
+            .path(IMAGE, false)
+            .and_then(|path| Ok((path.symlink_metadata()?, path)));
+        let (meta, path) = match result {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if linked(&meta) || !meta.is_file() || meta.len() != layout::SIZE as u64 {
+            return Err(invalid("invalid game memory file"));
+        }
+        let mut bytes = Vec::with_capacity(layout::SIZE);
+        fs::File::open(path)?
+            .take(layout::SIZE as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Image::parse(bytes).map(Some)
+    }
+
+    fn commit(&self, image: &Image, replace: bool) -> io::Result<()> {
+        let path = self.path(IMAGE, true)?;
+        let bytes = image.bytes();
+        if replace {
+            let info = path.symlink_metadata()?;
+            if linked(&info) || !info.is_file() || info.len() != layout::SIZE as u64 {
+                return Err(invalid("unsafe memory file"));
+            }
+            storage::replace_file(&path, bytes, None)
+        } else {
+            storage::stage_bytes(path.parent().unwrap(), bytes, None)?
+                .persist_noclobber(path)
+                .map_err(|e| e.error)?;
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    fn write(&self, slot: usize, value: &impl serde::Serialize, replace: bool) -> io::Result<()> {
         let mut data = Vec::from(*MAGIC);
         data.extend(self.scripts.to_le_bytes());
         data.extend((slot as u32).to_le_bytes());
@@ -108,7 +214,7 @@ impl Store {
         let crc = crc32fast::hash(&data[20..]);
         data[16..20].copy_from_slice(&crc.to_le_bytes());
         let path = self.path(slot, true)?;
-        if replace {
+        if replace && path.try_exists()? {
             let meta = path.symlink_metadata()?;
             if linked(&meta) || !meta.is_file() {
                 return Err(invalid("unsafe save target"));
@@ -123,7 +229,7 @@ impl Store {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Progress {
     special: Vec<i16>,
     history: Vec<u8>,
@@ -137,7 +243,7 @@ impl Progress {
             self.history.len(),
             self.gallery.len(),
             self.read.len(),
-        ) != (101, 256, 114, 0xfb4)
+        ) != (101, 256, profile::GALLERY_BYTES, profile::READ_GROUPS)
         {
             return Err(invalid("invalid progress banks"));
         }
@@ -145,27 +251,26 @@ impl Progress {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Slot<V> {
+#[derive(Deserialize)]
+struct LegacySlot {
     saved_ms: u64,
     machine: Vec<u8>,
     ordinary: Vec<i16>,
     progress: Progress,
-    view: V,
-    music_seconds: f64,
+    view: View,
 }
 
-impl Slot<View> {
-    fn label(&self, pc: Pc, font: &[roukaku_legacy_media::gim::Surface]) -> Vec<u8> {
+impl View {
+    fn label(&self, pc: Pc, ids: &[i16], font: &[roukaku_legacy_media::gim::Surface]) -> Vec<u8> {
         let mut label = format!(
             "Scene {:04}  /  {:06}  ",
-            IDS[pc.script as usize], pc.offset
+            ids[pc.script as usize], pc.offset
         )
         .into_bytes();
-        let mut text = if self.view.save_title.is_empty() {
-            self.view.text.as_slice()
+        let mut text = if self.save_title.is_empty() {
+            self.text.as_slice()
         } else {
-            self.view.save_title.as_slice()
+            self.save_title.as_slice()
         };
         while let Ok(Some(glyph)) = crate::font::glyph(text) {
             if label.len() + glyph.bytes > 59
@@ -179,7 +284,9 @@ impl Slot<View> {
         }
         label
     }
+}
 
+impl LegacySlot {
     fn validate(&self, game: &Game, store: &Store) -> io::Result<Machine> {
         self.progress.check()?;
         let view = &self.view;
@@ -226,21 +333,37 @@ impl Slot<View> {
 }
 
 impl Player<'_> {
-    fn progress(&self) -> Progress {
-        Progress {
-            special: self.special.to_vec(),
-            history: self.history.to_vec(),
-            gallery: self.gallery.to_vec(),
-            read: self.view.read.clone(),
-        }
+    pub(super) fn remember_stage(&mut self) -> io::Result<()> {
+        layout::remember_stage(self)
     }
-    fn apply_progress(&mut self, progress: Progress) {
+    fn apply_progress(&mut self, mut progress: Progress) {
+        // 0x513E0: persistent G flags are ORed, never rolled back by an older slot.
+        for (dst, src) in progress.special.iter_mut().zip(&self.special).take(90) {
+            *dst |= *src;
+        }
+        progress.special.resize(self.special.len(), 0);
+        progress.gallery.resize(self.gallery.len(), 0);
+        progress.history.resize(self.history.len(), 0);
+        for (dst, &old) in progress.read.iter_mut().zip(&self.view.read) {
+            *dst = (*dst).max(old);
+        }
+        for (dst, &old) in progress.history.iter_mut().zip(&self.history) {
+            *dst |= old;
+        }
+        for (dst, &old) in progress.gallery.iter_mut().zip(&self.gallery) {
+            *dst |= old;
+        }
         self.special.copy_from_slice(&progress.special);
         self.history.copy_from_slice(&progress.history);
         self.gallery.copy_from_slice(&progress.gallery);
         self.view.read = progress.read;
     }
     fn load_system(&mut self) -> io::Result<()> {
+        if let Some(image) = self.saves.image()? {
+            self.saves.cursor = image.cursor()?;
+            self.apply_progress(image.progress());
+            return Ok(());
+        }
         let progress: Progress = self.saves.read(SYSTEM)?;
         progress.check()?;
         self.apply_progress(progress);
@@ -253,39 +376,73 @@ impl Player<'_> {
             self.notice = Some(b"Could not read system data");
         }
     }
-    fn save_slot(&self, slot: usize, replace: bool) -> io::Result<()> {
-        let mut machine = vec![0; 0x5a6];
-        self.machine.patch(&mut machine, &self.saves.lengths)?;
-        let data = Slot {
-            saved_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_millis() as u64,
-            machine,
-            ordinary: self.ordinary.to_vec(),
-            progress: self.progress(),
-            view: &self.view,
-            music_seconds: self.sound.as_ref().map_or(0.0, Sound::music_position),
+    fn save_memory(&mut self, slot: usize, replace: bool) -> io::Result<()> {
+        let existing = self.saves.image()?;
+        let existed = existing.is_some();
+        let mut image = existing.unwrap_or_else(Image::new);
+        if !existed {
+            // A one-way import never writes back to the original .hxs files.
+            for i in 0..SYSTEM {
+                match self.saves.read::<LegacySlot>(i) {
+                    Ok(old) => image.import(i, self, &old)?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) if i == slot && replace => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        image.set_progress(self);
+        if slot != SYSTEM {
+            image.save(slot, self, replace)?;
+        }
+        let cursor = image.cursor()?;
+        let prior = if slot == AUTO {
+            Some(image.prior(slot)?)
+        } else {
+            None
         };
-        self.saves.write(slot, &data, replace)
+        self.saves.commit(&image, existed)?;
+        self.saves.cursor = cursor;
+        if let Some(previous) = prior {
+            self.view.previous = Some(previous);
+        }
+        Ok(())
     }
     pub(super) fn refresh_slots(&mut self) {
+        let image = self.saves.image();
         self.menu.entries = std::array::from_fn(|row| {
             let slot = self.menu.page * 8 + row;
-            match self.saves.read::<Slot<View>>(slot) {
-                Ok(data) => match data.validate(self.game, &self.saves) {
-                    Ok(m) => Some(data.label(m.pc, self.renderer.font())),
-                    Err(_) => Some(b"Invalid save".to_vec()),
-                },
+            let label = || -> io::Result<Option<Vec<u8>>> {
+                let font = self.renderer.font();
+                if let Some(img) = image.as_ref().map_err(|_| invalid("unreadable memory"))? {
+                    let Some(bytes) = img.slot(slot)? else {
+                        return Ok(None);
+                    };
+                    let (machine, _, view) = layout::decode(bytes, self)?;
+                    return Ok(Some(view.label(machine.pc, self.game.scene_ids, font)));
+                }
+                let old: LegacySlot = self.saves.read(slot)?;
+                let machine = old.validate(self.game, &self.saves)?;
+                Ok(Some(old.view.label(machine.pc, self.game.scene_ids, font)))
+            };
+            match label() {
+                Ok(value) => value,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(_) => Some(b"Unreadable save".to_vec()),
             }
         });
     }
     fn load_slot(&mut self, row: usize) -> io::Result<()> {
-        let data: Slot<View> = self.saves.read(self.menu.page * 8 + row)?;
-        let machine = data.validate(self.game, &self.saves)?;
-        let view = data.view;
+        let slot = self.menu.page * 8 + row;
+        let (machine, ordinary, view, progress) = if let Some(image) = self.saves.image()? {
+            let bytes = image.slot(slot)?.ok_or_else(|| invalid("empty slot"))?;
+            let (m, vars, view) = layout::decode(bytes, self)?;
+            (m, vars, view, image.progress())
+        } else {
+            let data: LegacySlot = self.saves.read(slot)?;
+            let m = data.validate(self.game, &self.saves)?;
+            (m, data.ordinary, data.view, data.progress)
+        };
         // Resolve the presentation before replacing the VM or stopping the live audio.
         self.renderer.set_animation_tick(view.cell);
         self.renderer.draw(
@@ -303,48 +460,31 @@ impl Player<'_> {
             },
         )?;
         if let Some(sound) = &mut self.sound {
-            sound.resume_music(&self.game.catalog, machine.bgm.track, data.music_seconds)?;
+            sound.resume_audio(&self.game.catalog, machine.bgm, view.effects)?;
         }
+        let mut view = view;
+        std::mem::swap(&mut view.read, &mut self.view.read);
         self.menu
             .controller
             .restore(row, &mut self.view, |_| Ok::<_, io::Error>(view))?;
         self.machine = machine;
-        self.ordinary.copy_from_slice(&data.ordinary);
-        self.apply_progress(data.progress);
+        self.ordinary.copy_from_slice(&ordinary);
+        self.apply_progress(progress);
         self.calendar = None;
         Ok(())
     }
     pub(super) fn autosave(&mut self) {
-        let mut oldest = None;
-        for i in AUTO..SYSTEM {
-            match self.saves.read::<Slot<View>>(i) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    oldest = Some((0, i, false));
-                    break;
-                }
-                Ok(s)
-                    if s.validate(self.game, &self.saves).is_ok()
-                        && oldest.is_none_or(|(t, _, _)| s.saved_ms < t) =>
-                {
-                    oldest = Some((s.saved_ms, i, true))
-                }
-                _ => {}
-            }
-        }
-        if !oldest.is_some_and(|(_, slot, replace)| self.save_slot(slot, replace).is_ok()) {
+        if self.save_memory(AUTO, true).is_err() {
             self.notice = Some(b"Auto save failed");
         }
     }
     pub(super) fn submit(&mut self, request: Request) {
         let result = match request {
             Request::Save(row) => {
-                self.save_slot(self.menu.page * 8 + row, self.menu.entries[row].is_some())
+                self.save_memory(self.menu.page * 8 + row, self.menu.entries[row].is_some())
             }
             Request::Load(row) => self.load_slot(row),
-            Request::SaveSystem => self.saves.path(SYSTEM, true).and_then(|path| {
-                self.saves
-                    .write(SYSTEM, &self.progress(), path.try_exists()?)
-            }),
+            Request::SaveSystem => self.save_memory(SYSTEM, true),
             Request::LoadSystem => self.load_system(),
         };
         match result {
@@ -376,10 +516,51 @@ mod tests {
     fn store(dir: &Path) -> Store {
         Store {
             root: dir.to_owned(),
+            game_id: "TEST12345".into(),
+            legacy: None,
             scripts: 123,
             lengths: vec![],
+            cursor: (0, 0),
         }
     }
+    #[test]
+    fn raw_image_reopens_without_header_and_rejects_partial_replacement() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = store(temp.path());
+        let image = Image::new();
+        store.commit(&image, false)?;
+        let path = store.path(IMAGE, false)?;
+        let bytes = fs::read(&path)?;
+        assert_eq!(bytes.len(), 0x46c00);
+        assert_eq!(store.image()?.unwrap().bytes(), bytes);
+        assert!(store.commit(&image, false).is_err());
+        fs::write(&path, &bytes[..1024])?;
+        assert!(store.image().is_err());
+        assert!(store.commit(&image, true).is_err());
+        assert_eq!(fs::read(path)?, &bytes[..1024]);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_slots_are_read_only_and_ambiguous_profiles_are_not_selected() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = store(temp.path());
+        old.write(1, &17, false)?;
+        assert_eq!(legacy_namespace(temp.path(), 99), None);
+        let mut new = store(temp.path());
+        new.game_id = "HXPS-0000007B".into();
+        new.legacy = legacy_namespace(temp.path(), 123);
+        assert_eq!(new.read::<u32>(1)?, 17);
+        new.write(1, &23, true)?;
+        assert_eq!(new.read::<u32>(1)?, 23);
+        assert_eq!(old.read::<u32>(1)?, 17);
+        let mut other = store(temp.path());
+        other.game_id = "TEST12346".into();
+        other.write(0, &7, false)?;
+        assert_eq!(legacy_namespace(temp.path(), 123), None);
+        Ok(())
+    }
+
     #[test]
     fn slots_survive_reopen_and_require_overwrite_consent() -> io::Result<()> {
         let temp = tempfile::tempdir()?;

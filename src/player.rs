@@ -1,14 +1,14 @@
 use crate::{
     allpac::AllpacArchive,
-    game::{Game, IDS},
+    game::Game,
     images::Images,
     invalid,
     layers::{Change, Stage},
+    profile::{self, animation::Track, calendar::Calendar, story_menu::StoryMenu, title::Title},
     render::Renderer,
     scene::{Bgm, Choices, Event, Machine, ReadPosition, TextEnd, Wait},
     script::{Branch, Calls, Pc, Script, Variables},
     sound::Sound,
-    title::Title,
 };
 use shinki_emu_formats::psp::{Button, Pad};
 use shinki_emu_sdk::host_audio::HostAudioSink;
@@ -51,6 +51,22 @@ struct View {
     save_title: Vec<u8>,
     #[serde(skip)]
     checkpoint: bool,
+    #[serde(skip)]
+    previous: Option<Box<[u8; 0x600]>>,
+    #[serde(skip)]
+    previous_stage: Option<Box<[u8; 0x280]>>,
+    #[serde(skip)]
+    speaker_id: u8,
+    #[serde(skip)]
+    pending_actor: u8,
+    #[serde(skip)]
+    record_index: u16,
+    #[serde(skip)]
+    record_serial: u16,
+    #[serde(skip)]
+    line_voice: Option<u32>,
+    #[serde(skip, default = "no_effects")]
+    effects: [i16; 3],
     position: Option<ReadPosition>,
     #[serde(skip)]
     read: Vec<u8>,
@@ -64,8 +80,11 @@ struct View {
     fade: Option<(i16, u32, u32)>,
     snow: Option<(bool, u32)>,
 }
+fn no_effects() -> [i16; 3] {
+    [-1; 3]
+}
 pub struct Player<'a> {
-    calendar: Option<crate::calendar::Calendar>,
+    calendar: Option<Calendar>,
     movie: Option<crate::movie::Movie>,
     sink: Option<Arc<HostAudioSink>>,
     movie_input: u32,
@@ -75,16 +94,16 @@ pub struct Player<'a> {
     archive: AllpacArchive,
     title: Title,
     splash: Option<(usize, u16, Vec<u8>)>,
-    menu: crate::story_menu::StoryMenu,
+    menu: StoryMenu,
     saves: saves::Store,
     notice: Option<&'static [u8]>,
     renderer: Renderer,
     sound: Option<Sound>,
     machine: Machine,
     ordinary: [i16; 1200],
-    special: [i16; 101],
-    history: [u8; 256],
-    gallery: [u8; 114],
+    special: [i16; 256],
+    history: [u8; 120],
+    gallery: [u8; 330],
     view: View,
     pub dirty: bool,
 }
@@ -116,7 +135,7 @@ impl<'a> Player<'a> {
             crate::movie::Clip::mvpl_resolved(3, true)?,
             audio.clone(),
         )?;
-        let menu = crate::story_menu::StoryMenu::new(&game.catalog, &mut archive)?;
+        let menu = StoryMenu::new(&game.catalog, &mut archive)?;
         let renderer = Renderer::new(&game.root)?;
         let sound = if let Some(sink) = audio.clone() {
             let mut s = Sound::new(&game.root, sink)?;
@@ -144,12 +163,13 @@ impl<'a> Player<'a> {
             images: Images::new(&game.catalog)?,
             scripts: game.scripts()?,
             machine: initial(),
-            gallery: [0; 114],
+            gallery: [0; 330],
             ordinary: [0; 1200],
-            special: [0; 101],
-            history: [0; 256],
+            special: [0; 256],
+            history: [0; 120],
             view: View {
-                read: vec![0; 0xfb4],
+                effects: no_effects(),
+                read: vec![0; profile::READ_GROUPS],
                 ..View::default()
             },
             dirty: true,
@@ -176,6 +196,7 @@ impl<'a> Player<'a> {
                 let read = std::mem::take(&mut self.view.read);
                 self.view = View {
                     screen: Screen::Running,
+                    effects: no_effects(),
                     read,
                     ..View::default()
                 };
@@ -183,7 +204,9 @@ impl<'a> Player<'a> {
             Screen::Title => {
                 match self.view.selected {
                     1 => {
-                        self.menu.controller = crate::menu::Controller::continue_game(0).unwrap();
+                        let (page, row) = self.saves.cursor;
+                        self.menu.page = page;
+                        self.menu.controller = crate::menu::Controller::continue_game(row).unwrap();
                         self.refresh_slots();
                     }
                     2 => self.notice = Some(b"Settings unavailable"),
@@ -196,6 +219,7 @@ impl<'a> Player<'a> {
                 self.dirty = true;
             }
             Screen::Text => {
+                self.remember_stage()?;
                 // SELD overlays the preceding dialogue until the next page.
                 self.view.page_finished = true;
                 self.view.screen = Screen::Running;
@@ -208,6 +232,7 @@ impl<'a> Player<'a> {
                 self.view.screen = Screen::Running;
             }
             Screen::Animation { duration } => {
+                self.remember_stage()?;
                 self.view.cell = duration;
                 self.dirty = true;
                 self.view.screen = Screen::Running;
@@ -452,7 +477,7 @@ impl<'a> Player<'a> {
         }
         let ctx = Branch {
             scripts: &self.scripts,
-            ids: &IDS,
+            ids: self.game.scene_ids,
             blocked: false,
             condition: 0,
         };
@@ -469,6 +494,7 @@ impl<'a> Player<'a> {
         let sound = &mut self.sound;
         let catalog = &self.game.catalog;
         let images = &self.images;
+        let mut heard = 0i16;
         self.machine
             .run_slice(&ctx, bytes, &mut vars, &self.game.backgrounds, |event| {
                 if view.page_finished
@@ -486,6 +512,7 @@ impl<'a> Player<'a> {
                     Event::Append { text, end } => {
                         view.text.extend_from_slice(text);
                         if end != TextEnd::Continue {
+                            view.next_record();
                             view.screen = Screen::Text;
                         }
                     }
@@ -511,6 +538,7 @@ impl<'a> Player<'a> {
                     }
                     Event::BackgroundWait => view.screen = Screen::Running,
                     Event::StopEffect { channel, fade } => {
+                        view.effects[channel as usize % 3] = -1;
                         if let Some(s) = sound {
                             s.stop_effect(channel as usize, fade);
                         }
@@ -535,10 +563,13 @@ impl<'a> Player<'a> {
                         {
                             s.voice(catalog, id)?;
                         }
+                        view.speaker_id = std::mem::take(&mut view.pending_actor);
+                        view.line_voice = view.voice;
                         view.voice = None;
                         view.mark(position)?;
                         view.text.extend_from_slice(text);
                         if end != TextEnd::Continue {
+                            view.next_record();
                             view.screen = Screen::Text;
                         }
                     }
@@ -547,11 +578,13 @@ impl<'a> Player<'a> {
                         if layer.animation != 0
                             && let Some(member) = layer.member
                         {
-                            let track = crate::animation::Track::for_name(&catalog.names[member])?;
+                            let track = Track::for_name(&catalog.names[member])
+                                .ok_or_else(|| invalid("unknown STAW animation descriptor"))?;
                             view.cell = 0;
                             view.screen = Screen::Animation {
                                 duration: track.duration() * usize::from(layer.animation),
                             };
+                            view.next_record();
                         }
                     }
                     Event::Layer(change) => {
@@ -561,31 +594,54 @@ impl<'a> Player<'a> {
                         view.speaker.clear();
                         view.speaker.extend_from_slice(name);
                     }
-                    Event::Voice { immediate, id, .. } => {
-                        if fast {
-                            view.voice = None;
-                        } else if immediate {
+                    Event::Voice {
+                        immediate,
+                        id,
+                        speaker,
+                    } => {
+                        let actor = profile::voice_actor(speaker);
+                        if (1..=11).contains(&actor) {
+                            heard |= 1 << (actor - 1);
+                        }
+                        if immediate {
+                            view.speaker_id = actor;
+                            view.line_voice = id;
                             if let Some(id) = id
+                                && !fast
                                 && let Some(s) = sound
                             {
                                 s.voice(catalog, id)?;
                             }
                         } else {
+                            view.pending_actor = actor;
                             view.voice = id;
                         }
                     }
-                    Event::Effect { channel, name } => {
+                    Event::Effect {
+                        channel,
+                        name,
+                        looping,
+                    } => {
+                        let i = channel as usize % 3;
+                        view.effects[i] = -1;
                         if let Some(s) = sound {
                             if name.is_empty() {
-                                s.stop_effect(channel as usize, 0);
-                            } else if !fast {
-                                s.effect(catalog, channel as usize, name)?;
+                                s.stop_effect(i, 0);
+                            } else if !fast || looping {
+                                let id = s.effect_id(name)?;
+                                s.effect(catalog, i, id, looping)?;
+                                if looping {
+                                    view.effects[i] = id;
+                                }
                             }
                         }
                     }
                     Event::Music { track, fade } => {
                         if let Some(s) = sound {
                             s.music(catalog, track, fade)?;
+                        }
+                        if let Some(flag) = self.gallery.get_mut(250 + track as usize) {
+                            *flag = 1;
                         }
                     }
                     Event::Stop => {
@@ -632,16 +688,15 @@ impl<'a> Player<'a> {
                         view.save_title.clear();
                         view.save_title.extend_from_slice(text);
                     }
-                    Event::AutoSave { .. } => view.checkpoint = true,
+                    Event::AutoSave { .. } => {
+                        view.next_record();
+                        view.checkpoint = true;
+                    }
                     Event::FadeBarrier { .. } => view.screen = Screen::Timer(1),
                     Event::Background(_) => view.stage.reset_scroll(),
                     Event::Fallthrough(_) => {}
                     Event::VisualEvent(fields) => {
-                        self.calendar = Some(crate::calendar::Calendar::new(
-                            catalog,
-                            &mut self.archive,
-                            fields,
-                        )?);
+                        self.calendar = Some(Calendar::new(catalog, &mut self.archive, fields)?);
                     }
                     Event::Motion(_) | Event::Movie { .. } => {
                         use crate::movie::{Clip, Movie};
@@ -665,12 +720,12 @@ impl<'a> Player<'a> {
                 }
                 Ok(())
             })?;
-        if view.checkpoint
-            && matches!(
-                view.screen,
-                Screen::Selecting(_) | Screen::Text | Screen::Animation { .. }
-            )
-        {
+        self.special[73] |= heard;
+        if self.machine.background >= 0 {
+            let id = self.machine.background as usize;
+            self.gallery[id / 8] |= 1 << (id % 8);
+        }
+        if view.checkpoint {
             view.checkpoint = false;
             self.autosave();
         }
@@ -742,11 +797,18 @@ impl<'a> Player<'a> {
     }
 }
 impl View {
+    fn next_record(&mut self) {
+        self.record_index = (self.record_index + 1) % 800;
+        self.record_serial = (self.record_serial + 1) & 0x7fff;
+    }
+
     fn clear_page(&mut self) {
         self.text.clear();
         self.colors.clear();
         self.speaker.clear();
         self.page_finished = false;
+        self.line_voice = None;
+        self.speaker_id = 0;
     }
 
     fn mark(&mut self, pos: ReadPosition) -> io::Result<()> {

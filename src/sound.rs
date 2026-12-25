@@ -112,43 +112,43 @@ impl Sound {
 
     /// Fade duration is in milliseconds, after the VM's argument scaling.
     pub fn music(&mut self, c: &Catalog, track: i16, fade: i16) -> io::Result<()> {
-        self.start_music(c, track, fade, 0.0)
+        self.start_music(c, Bgm { track, volume: 255 }, fade)
     }
 
-    pub(crate) fn music_position(&self) -> f64 {
-        self.music.as_ref().map_or(0.0, StaticSoundHandle::position)
-    }
-
-    pub(crate) fn resume_music(
+    pub(crate) fn resume_audio(
         &mut self,
         c: &Catalog,
-        track: i16,
-        position: f64,
+        bgm: Bgm,
+        effects: [i16; 3],
     ) -> io::Result<()> {
-        self.start_music(c, track, 0, position)?;
+        let mut clips = [None, None, None];
+        for (clip, id) in clips.iter_mut().zip(effects) {
+            if id != -1 {
+                *clip = Some(self.effect_data(c, id)?.loop_region(..));
+            }
+        }
+        self.start_music(c, bgm, 0)?;
         self.stop_voice();
-        for channel in 0..self.effects.len() {
+        for (channel, clip) in clips.into_iter().enumerate() {
             self.stop_effect(channel, 0);
+            if let Some(data) = clip {
+                self.effects[channel] = Some(self.mixer.play(data).map_err(io::Error::other)?);
+            }
         }
         Ok(())
     }
 
-    fn start_music(&mut self, c: &Catalog, track: i16, fade: i16, position: f64) -> io::Result<()> {
-        let bgm = Bgm { track, volume: 255 };
+    fn start_music(&mut self, c: &Catalog, bgm: Bgm, fade: i16) -> io::Result<()> {
         let Some((mut wave, timing)) = bgm.load(c, &mut self.bgm)? else {
             self.stop(fade);
             return Ok(());
         };
-        if !position.is_finite()
-            || position < 0.0
-            || position > f64::from(timing.samples) / f64::from(timing.rate)
-        {
-            return Err(invalid("invalid music position"));
-        }
         let region = timing.loop_region;
         let data = self
             .atrac(&mut wave, 164)?
-            .start_position(position)
+            .volume(kira::Decibels(
+                20.0 * (f32::from(bgm.volume) / 255.0).max(0.0001).log10(),
+            ))
             .loop_region(Samples(region.start as usize)..Samples(region.end as usize))
             .fade_in_tween((fade > 0).then(|| tween(fade)));
         let next = self.mixer.play(data).map_err(io::Error::other)?;
@@ -201,24 +201,34 @@ impl Sound {
         }
     }
 
-    pub fn effect(&mut self, c: &Catalog, channel: usize, name: &[u8]) -> io::Result<()> {
-        if name.is_empty() || self.labels[0].len() != c.effects.len() {
-            return Err(invalid("invalid effect name or VSE label count"));
-        }
+    pub(crate) fn effect_id(&self, name: &[u8]) -> io::Result<i16> {
         let lookup = |bank: usize| {
             self.labels[bank]
                 .iter()
                 .position(|n| n.eq_ignore_ascii_case(name))
         };
+        let id = lookup(1)
+            .map(|i| 10000 + i)
+            .or_else(|| lookup(0))
+            .ok_or_else(|| invalid("unknown sound effect"))?;
+        i16::try_from(id).map_err(|_| invalid("invalid sound effect index"))
+    }
+
+    fn effect_data(&mut self, c: &Catalog, id: i16) -> io::Result<StaticSoundData> {
         let owned;
-        let bytes = if let Some(i) = lookup(1) {
-            let clip = &self.clips[i];
+        let bytes = if id >= 10000 {
+            let clip = self
+                .clips
+                .get((id - 10000) as usize)
+                .ok_or_else(|| invalid("invalid ACX effect"))?;
             &self.se[clip.offset as usize..(clip.offset + clip.length) as usize]
-        } else if let Some(i) = lookup(0) {
-            owned = c.effects[i].read(&mut self.vse, 16 << 20)?;
-            &owned[..]
         } else {
-            return Err(invalid("unknown sound effect"));
+            owned = c
+                .effects
+                .get(id as usize)
+                .ok_or_else(|| invalid("invalid VSE effect"))?
+                .read(&mut self.vse, 16 << 20)?;
+            &owned[..]
         };
         let cri::Audio::Pcm {
             sample_rate,
@@ -231,12 +241,23 @@ impl Sound {
         if frames.is_empty() {
             return Err(invalid("empty sound effect"));
         }
-        let data = StaticSoundData {
+        Ok(StaticSoundData {
             sample_rate,
             frames: frames.into_iter().map(|[l, r]| Frame::new(l, r)).collect(),
             settings: Default::default(),
             slice: None,
-        };
+        })
+    }
+
+    pub(crate) fn effect(
+        &mut self,
+        c: &Catalog,
+        channel: usize,
+        id: i16,
+        looping: bool,
+    ) -> io::Result<()> {
+        let data = self.effect_data(c, id)?;
+        let data = if looping { data.loop_region(..) } else { data };
         let next = self.mixer.play(data).map_err(io::Error::other)?;
         self.stop_effect(channel, 0);
         self.effects[channel % 3] = Some(next);

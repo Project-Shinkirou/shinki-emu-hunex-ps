@@ -302,43 +302,48 @@ fn compose(
         let x = 60 * 16 + i32::from(layer.x) * 9;
         let y = -16 + i32::from(layer.y) * 272 / 30;
         let fg = &stand.foreground;
-        if name == b"ANIM_BG_IMG03.MZP" {
-            if (fg.width, fg.height) != (416, 896) {
-                return Err(invalid("invalid prologue animation atlas"));
+        use crate::profile::animation::{self, Track};
+        match Track::for_name(name) {
+            Some(Track::Captions) => {
+                if (fg.width, fg.height) != (416, 896) {
+                    return Err(invalid("invalid prologue animation atlas"));
+                }
+                let image = raster(fg)?;
+                for (row, dx, dy, opacity) in animation::captions(cell) {
+                    let alpha = (u16::from(opacity) * u16::from(layer.alpha) / 255) as u8;
+                    image.sprite(
+                        &mut pixels,
+                        WIDTH,
+                        [0, row * 64, 416, 64],
+                        [x + dx, y + dy, 416 * 12, 64 * 272 * 16 / 360],
+                        [255, 255, 255, alpha],
+                    );
+                }
             }
-            let image = raster(fg)?;
-            for (row, dx, dy, opacity) in crate::animation::captions(cell) {
-                let alpha = (u16::from(opacity) * u16::from(layer.alpha) / 255) as u8;
-                image.sprite(
+            Some(Track::Sequence) => {
+                if (fg.width, fg.height) != (480, 1344) {
+                    return Err(invalid("invalid character animation atlas"));
+                }
+                let row = animation::sequence_row(cell);
+                raster(fg)?.sprite(
                     &mut pixels,
                     WIDTH,
-                    [0, row * 64, 416, 64],
-                    [x + dx, y + dy, 416 * 12, 64 * 272 * 16 / 360],
-                    [255, 255, 255, alpha],
-                );
-            }
-        } else if name == b"ANIM_BG_IMG241_00.MZP" {
-            if (fg.width, fg.height) != (480, 1344) {
-                return Err(invalid("invalid character animation atlas"));
-            }
-            let row = crate::animation::sequence_row(cell);
-            raster(fg)?.sprite(
-                &mut pixels,
-                WIDTH,
-                [0, row * 448, 480, 448],
-                [x, y, 480 * 12, 448 * 272 * 16 / 360],
-                tint,
-            );
-        } else {
-            for part in stand.body.iter().chain(std::iter::once(fg)) {
-                let (w, h) = (part.width as i32, part.height as i32);
-                raster(part)?.sprite(
-                    &mut pixels,
-                    WIDTH,
-                    [0, 0, w, h],
-                    [x, y, w * 12, h * 272 * 16 / 360],
+                    [0, row * 448, 480, 448],
+                    [x, y, 480 * 12, 448 * 272 * 16 / 360],
                     tint,
                 );
+            }
+            None => {
+                for part in stand.body.iter().chain(std::iter::once(fg)) {
+                    let (w, h) = (part.width as i32, part.height as i32);
+                    raster(part)?.sprite(
+                        &mut pixels,
+                        WIDTH,
+                        [0, 0, w, h],
+                        [x, y, w * 12, h * 272 * 16 / 360],
+                        tint,
+                    );
+                }
             }
         }
     }

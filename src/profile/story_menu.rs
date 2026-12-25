@@ -200,14 +200,13 @@ impl StoryMenu {
             let expanded = i == row;
             let bar = &self.save[4 + mode * 2 + usize::from(expanded)];
             c.image(bar, [18, y, 444, if expanded { 51 } else { 21 }])?;
-            c.text(
-                &[b'0', b'1' + i as u8],
-                21,
-                y + 3,
-                13,
-                14,
-                [255, 237, 175, 255],
-            )?;
+            let number = (self.page * 8 + i + 1) as u8;
+            let index = match self.page {
+                8 => [b'Q', b'1' + i as u8],
+                9 => [b'A', b'1' + i as u8],
+                _ => [b'0' + number / 10, b'0' + number % 10],
+            };
+            c.text(&index, 21, y + 3, 13, 14, [255, 237, 175, 255])?;
             let label = self.entries[i].as_deref().unwrap_or(NO_DATA);
             c.text(label, 40, y + 3, 13, 14, [199, 255, 225, 255])?;
             y += if expanded { 52 } else { 22 };

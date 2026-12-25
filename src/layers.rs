@@ -72,17 +72,8 @@ fn frames(ms: i32) -> u16 {
     ((ms.wrapping_mul(60) / 1000) as i16).max(0) as u16
 }
 
-// ULJM05889, 51 signed halfwords with a stride of four at VA 0x2473bc.
 fn layer(field: &[u8]) -> io::Result<usize> {
-    match number(field) {
-        0..=3 => Ok(0),
-        n @ 4..=30 => Ok((n - 3) as usize),
-        31..=34 => Ok(28),
-        35..=39 => Ok(29),
-        40 => Ok(30),
-        41..=50 => Ok(31),
-        _ => Err(invalid("layer outside table")),
-    }
+    crate::profile::layer(number(field))
 }
 
 fn coordinate(field: &[u8], scale: i32, base: i32) -> Option<i16> {

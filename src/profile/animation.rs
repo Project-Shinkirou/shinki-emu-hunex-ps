@@ -1,7 +1,5 @@
 //! The two finite STAW tracks in ULJM05889. Units are animation ticks,
 //! not the host's presentation sample counter (0x78780, 0x7897c, 0x78e80).
-use crate::invalid;
-use std::io;
 
 // Entry 350: each strip has an ingress, a hold and an egress. The cut points
 // are not a uniform grid; several strips can be visible simultaneously.
@@ -27,11 +25,11 @@ pub enum Track {
     Sequence,
 }
 impl Track {
-    pub fn for_name(name: &[u8]) -> io::Result<Self> {
+    pub fn for_name(name: &[u8]) -> Option<Self> {
         match name {
-            b"ANIM_BG_IMG03.MZP" => Ok(Self::Captions),
-            b"ANIM_BG_IMG241_00.MZP" => Ok(Self::Sequence),
-            _ => Err(invalid("unknown STAW animation descriptor")),
+            b"ANIM_BG_IMG03.MZP" => Some(Self::Captions),
+            b"ANIM_BG_IMG241_00.MZP" => Some(Self::Sequence),
+            _ => None,
         }
     }
     pub fn duration(self) -> usize {

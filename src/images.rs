@@ -13,6 +13,7 @@ pub struct Images<'a> {
     names: NameIndex<'a>,
     stands: Range<usize>,
     backgrounds: Range<usize>,
+    save_stands: Range<usize>,
 }
 
 /// Draw the optional body first and the expression at the same top-left origin.
@@ -30,16 +31,25 @@ impl<'a> Images<'a> {
         let bg = catalog
             .lookup_05889(b"BG_TOP.MZP")
             .ok_or_else(|| invalid("missing BG_TOP"))?;
-        // The 909 slots at VA 0x2168F0 start immediately after the marker.
-        let end = bg + 1 + 909;
+        let end = bg + 1 + crate::profile::BACKGROUNDS;
         if stand + 1 >= bg || end > catalog.all.len() || catalog.names.len() != catalog.all.len() {
             return Err(invalid("invalid ALLPAC image ranges"));
         }
+        // The thumbnail directory follows the 0x21DAC0 character order.
+        let first = catalog
+            .lookup_05889(b"THUMSTAND_TOP.MZP")
+            .ok_or_else(|| invalid("missing saved character table"))?
+            + 1;
+        let count = catalog.names[first..]
+            .iter()
+            .take_while(|s| s.ends_with(b".MZP"))
+            .count();
         Ok(Self {
             catalog,
             names: catalog.name_index(),
             stands: stand + 1..bg,
             backgrounds: bg + 1..end,
+            save_stands: first..first + count,
         })
     }
 
@@ -69,19 +79,33 @@ impl<'a> Images<'a> {
             .ok_or_else(|| invalid("unknown background name"))
     }
 
-    // The character directory at 0x21dac0 references 52-byte descriptors
-    // at 0x1c5e00. Four logical names do not match the file stem.
     fn resolve_stand(&self, key: &[u8]) -> Option<usize> {
-        let file: &[u8] = match key {
-            b"ANIM_BG_IMG156_01.MZP" => b"ANIM_BG_IMG156_1.MZP",
-            b"ANIM_BG_IMG156_02.MZP" => b"ANIM_BG_IMG156_2.MZP",
-            b"ANIM_CHAR_SN1_5_2.MZP" => b"ANIM_CHAR_SN1_5.MZP",
-            b"ANIM_CHAR_SN1_5UP_2.MZP" => b"ANIM_CHAR_SN1_5UP.MZP",
-            _ => key,
-        };
+        let file = crate::profile::stand_file(key);
         self.find(&self.backgrounds, file)
-            .filter(|&n| matches!(n-self.backgrounds.start,0..=823 | 851..=866))
+            .filter(|&n| crate::profile::is_stand_background(n - self.backgrounds.start))
             .or_else(|| self.find(&self.stands, file))
+    }
+
+    pub(crate) fn save_id(&self, member: usize) -> io::Result<i16> {
+        let key = self
+            .catalog
+            .names
+            .get(member)
+            .ok_or_else(|| invalid("invalid stand member"))?;
+        let ordinal = self
+            .find(&self.save_stands, key)
+            .ok_or_else(|| invalid("stand missing from save table"))?;
+        i16::try_from(ordinal - self.save_stands.start).map_err(|_| invalid("stand ID overflow"))
+    }
+
+    pub(crate) fn save_member(&self, id: i16) -> io::Result<usize> {
+        let ordinal = self
+            .save_stands
+            .clone()
+            .nth(id as usize)
+            .ok_or_else(|| invalid("invalid saved stand ID"))?;
+        self.resolve_stand(&self.catalog.names[ordinal])
+            .ok_or_else(|| invalid("missing saved stand"))
     }
 
     /// A lookup miss stores -1 at 0x69098. It is not a missing texture

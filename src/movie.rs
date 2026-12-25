@@ -33,13 +33,9 @@ impl Clip {
     // 0x674bc resolves the second field before queuing action 1. The two
     // language tables at 0x42f24 have identical entries in this release.
     pub fn mvpl_resolved(index: i16, skippable: bool) -> io::Result<Self> {
-        let file = match index {
-            0 => "demo.pmf",
-            1 => "opening.pmf",
-            2 => "ending.pmf",
-            3 => "logo.pmf",
-            _ => return Err(invalid("unknown MVPL index")),
-        };
+        let file = *crate::profile::MOVIES
+            .get(index as usize)
+            .ok_or_else(|| invalid("unknown MVPL index"))?;
         Ok(Self {
             file,
             skippable,
@@ -51,12 +47,9 @@ impl Clip {
     // 0x4306c refer to 1, 1 and 21 consecutive ALLPAC members respectively.
     // Their concatenations are byte-identical to these standalone streams.
     pub fn stmv(index: i16) -> io::Result<Self> {
-        let file = match index {
-            0 => "scene01.pmf",
-            1 => "scene02.pmf",
-            2 => "mu20.pmf",
-            _ => return Err(invalid("unknown STMV index")),
-        };
+        let file = *crate::profile::MOTIONS
+            .get(index as usize)
+            .ok_or_else(|| invalid("unknown STMV index"))?;
         Ok(Self {
             file,
             skippable: true,

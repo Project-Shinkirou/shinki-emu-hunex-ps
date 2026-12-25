@@ -6,16 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-// ULJM05889 script index table at 0x247e98. Do not derive dispatch IDs from names.
-pub const IDS: [i16; 55] = [
-    110, 1000, 1010, 2000, 2010, 2020, 2030, 2040, 3000, 3010, 3020, 3030, 3040, 4000, 4010, 4020,
-    4030, 4050, 4060, 4070, 5000, 5010, 5020, 5030, 5040, 5050, 6000, 6010, 6020, 6030, 6040, 6050,
-    6060, 6070, 7000, 7010, 7020, 7030, 7040, 7050, 7060, 7070, 8000, 9500, 9501, 9502, 9503, 9504,
-    9505, 9506, 9507, 9508, 9509, 9510, 9511,
-];
-
 pub struct Game {
     pub root: PathBuf,
+    pub game_id: String,
+    pub scene_ids: &'static [i16],
+    pub(crate) script_crc: u32,
     pub(crate) game_dir: PathBuf,
     pub catalog: Catalog,
     pub archive: AllpacArchive,
@@ -45,13 +40,8 @@ impl Game {
                 .ok_or_else(|| invalid("missing game root"))?
                 .join("INSDIR");
         }
-        let mut archive = AllpacArchive::open(
-            path,
-            &root,
-            &install.join("ALLPAC.MRG"),
-            &catalog,
-            key_file,
-        )?;
+        let mut archive =
+            AllpacArchive::open(path, &root, &install.join("ALLPAC.MRG"), &catalog, key_file)?;
         let get = |name: &[u8]| {
             catalog
                 .lookup_05889(name)
@@ -65,17 +55,16 @@ impl Game {
         }
         let labels = archive.read_member(&catalog, adr, 1 << 20)?;
         let table = Mzp::new(&labels).map_err(|_| invalid("invalid SCR_ADR.MRG"))?;
-        if table.len() != 43 {
-            return Err(invalid("unsupported label directory"));
-        }
-        let mut scenes = Vec::with_capacity(IDS.len());
+        let scene_ids = crate::profile::scene_ids(&catalog.names[top + 1..], table.len())?;
+        let mut scenes = Vec::with_capacity(scene_ids.len());
+        let mut hash = crc32fast::Hasher::new();
         let mut total = 0;
-        for (index, &id) in IDS.iter().enumerate() {
+        for (index, &id) in scene_ids.iter().enumerate() {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             let ordinal = top + 1 + index;
-            if catalog.script_member(&IDS, id) != Some(ordinal) {
+            if catalog.script_member(scene_ids, id) != Some(ordinal) {
                 return Err(invalid("inconsistent scene index"));
             }
             let raw = archive.read_member(&catalog, ordinal, 16 << 20)?;
@@ -103,10 +92,12 @@ impl Game {
                     }
                 }
             }
+            hash.update(&(bytes.len() as u32).to_le_bytes());
+            hash.update(&bytes);
             scenes.push(bytes);
         }
         let images = Images::new(&catalog)?;
-        let mut backgrounds = vec![0; 909 * 32];
+        let mut backgrounds = vec![0; crate::profile::BACKGROUNDS * 32];
         for (i, row) in backgrounds.chunks_exact_mut(32).enumerate() {
             let name = &catalog.names[images.background_member(i as i16)?];
             let stem = name.split(|&b| b == b'.').next().unwrap();
@@ -115,8 +106,13 @@ impl Game {
             }
             row[..stem.len()].copy_from_slice(stem);
         }
+        let script_crc = hash.finalize();
+        let game_id = crate::save_meta::game_id(&root, script_crc)?;
         Ok(Self {
             root,
+            game_id,
+            scene_ids,
+            script_crc,
             game_dir: path.to_owned(),
             catalog,
             archive,

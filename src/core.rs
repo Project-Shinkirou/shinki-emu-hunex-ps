@@ -97,7 +97,7 @@ fn descriptor() -> abi::Descriptor {
         configuration: CONFIG_FIELDS.0.as_ptr(),
         configuration_count: CONFIG_FIELDS.0.len(),
         display_name: abi::Bytes::from_static(b"HuneX PS"),
-        family_name: abi::Bytes::from_static(b"PSP"),
+        family_name: abi::Bytes::from_static(b"HuneX PS"),
         render: abi::RenderExtentSupport::default(),
     }
 }
@@ -223,8 +223,12 @@ unsafe extern "C" fn probe(
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
         let path = Path::new(unsafe { path.text(PATH_LIMIT) }.map_err(invalid)?);
-        load_game(path, None, || false)?;
-        let game_id = abi::Bytes::from_static(b"ULJM05889");
+        let game = load_game(path, None, || false)?;
+        // ProbeResult borrows module storage until the next ordinary ABI call.
+        static PROBE_ID: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let mut id = PROBE_ID.lock().unwrap();
+        *id = game.game_id;
+        let game_id = abi::Bytes::new(id.as_bytes());
         unsafe {
             output.write(abi::ProbeResult {
                 game_id,
