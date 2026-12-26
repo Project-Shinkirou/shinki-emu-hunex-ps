@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::{game::Game, player::Player};
+use crate::{game::Game, player::Player, render::gpu::Gpu};
 use shinki_emu_abi as abi;
 use shinki_emu_formats::psp::{Button, FrameClock, Pad, keyboard};
+#[cfg(not(target_arch = "wasm32"))]
+use shinki_emu_sdk::gpu_scene::GpuSceneHost;
+#[cfg(target_arch = "wasm32")]
+type GpuSceneHost = ();
 use shinki_emu_sdk::native::{NativeFailure as Failure, ServiceContext, lease_cpu};
 use shinki_emu_sdk::{
     host_audio::HostAudioSink, presentation::PresentationRequests, runtime::AudioSink,
@@ -137,14 +141,41 @@ impl Session {
         game: Game,
         surface: abi::SurfaceInfo,
         audio: Option<Arc<HostAudioSink>>,
+        gpu: Option<GpuSceneHost>,
     ) -> Result<Self, Failure> {
-        let shared = Arc::new(Shared::new(services, surface, audio));
+        // The client owns a thread-affine GPU target. Negotiate on its worker
+        // before exposing a raster to the host, including a declined target.
+        let (opened, ready) = sync_channel::<Result<Arc<Shared>, String>>(1);
         let (commands, receiver) = sync_channel(QUEUE_CAPACITY);
-        let worker_shared = Arc::clone(&shared);
+
         let worker = thread::Builder::new()
             .name("hunex".into())
             .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| run(&worker_shared, receiver, game)));
+                #[cfg(target_arch = "wasm32")]
+                let gpu: Option<Box<Gpu>> = {
+                    let _ = gpu;
+                    None
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let gpu = match crate::render::gpu::Hosted::open(gpu, surface.raster) {
+                    Ok(gpu) => gpu.map(|target| Box::new(target) as Box<Gpu>),
+                    Err(err) => {
+                        let _ = opened.send(Err(err.to_string()));
+                        return false;
+                    }
+                };
+                let actual = if gpu.is_some() {
+                    surface
+                } else {
+                    self::surface()
+                };
+                let worker_shared = Arc::new(Shared::new(services, actual, audio));
+                if opened.send(Ok(worker_shared.clone())).is_err() {
+                    return false;
+                }
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run(&worker_shared, receiver, game, gpu)
+                }));
                 let completed =
                     matches!(result, Ok(Ok(()))) || worker_shared.stop.load(Ordering::Acquire);
                 if let Ok(Err(e)) = result {
@@ -168,6 +199,17 @@ impl Session {
                     "could not start the HuneX PS worker",
                 )
             })?;
+        let shared = match ready.recv() {
+            Ok(Ok(shared)) => shared,
+            failure => {
+                let _ = worker.join();
+                let message = failure
+                    .ok()
+                    .and_then(Result::err)
+                    .unwrap_or_else(|| "worker failed during setup".into());
+                return Err(Failure::new(abi::CORE_ERROR, "HUNEX_GPU_SETUP", message));
+            }
+        };
         Ok(Self {
             shared,
             commands,
@@ -177,6 +219,10 @@ impl Session {
 
     pub(super) fn check_cancelled(&self) -> Result<(), Failure> {
         check_cancelled(&self.shared.services)
+    }
+
+    pub(super) fn surface(&self) -> abi::SurfaceInfo {
+        self.shared.surface
     }
 
     pub(super) fn valid_frame(&self, id: abi::FrameIdentity) -> bool {
@@ -314,7 +360,12 @@ pub(super) fn gamepad(index: u32) -> Option<Button> {
     .get(index as usize)
     .copied()
 }
-fn run(shared: &Shared, commands: Receiver<Command>, game: Game) -> std::io::Result<()> {
+fn run(
+    shared: &Shared,
+    commands: Receiver<Command>,
+    game: Game,
+    mut gpu: Option<Box<Gpu>>,
+) -> std::io::Result<()> {
     let mut player = Player::new(&game, shared.audio.clone(), shared.stop.clone())?;
     let mut pad = Pad::default();
     let mut pointer = None;
@@ -344,16 +395,20 @@ fn run(shared: &Shared, commands: Receiver<Command>, game: Game) -> std::io::Res
                 .advance
                 .store(player.can_advance(), Ordering::Release);
             if player.dirty && Instant::now() >= next_present {
-                let pixels = player.draw()?;
-                if pixels.len() != 480 * 270 * 4 {
-                    return Err(crate::invalid("unexpected frame size"));
-                }
+                let pixels = player.draw(gpu.as_deref_mut())?;
                 generation += 1;
-                *shared.published.lock().unwrap() = Some(Published {
-                    generation,
-                    timestamp_ns: start.elapsed().as_nanos() as u64,
-                    pixels: Arc::new(pixels),
-                });
+                if let Some(target) = &mut gpu {
+                    target.submit(generation, pixels)?;
+                } else {
+                    if pixels.len() != 480 * 270 * 4 {
+                        return Err(crate::invalid("unexpected frame size"));
+                    }
+                    *shared.published.lock().unwrap() = Some(Published {
+                        generation,
+                        timestamp_ns: start.elapsed().as_nanos() as u64,
+                        pixels: Arc::new(pixels),
+                    });
+                }
                 next_present = Instant::now()
                     .checked_add(interval)
                     .unwrap_or_else(Instant::now);
@@ -391,7 +446,7 @@ fn run(shared: &Shared, commands: Receiver<Command>, game: Game) -> std::io::Res
             Ok(Command::CancelPointer) => pointer = None,
             Ok(Command::Move(x, y)) => cursor = (x, y),
             Ok(Command::Pointer(button, true)) if !paused => {
-                pointer = Some((button, cursor.0, cursor.1))
+                pointer = (cursor.0 >= 0 && cursor.1 >= 0).then_some((button, cursor.0, cursor.1))
             }
             Ok(Command::Pointer(button, false)) if !paused => {
                 let (x, y) = cursor;

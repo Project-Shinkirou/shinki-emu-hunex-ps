@@ -458,6 +458,7 @@ impl Player<'_> {
                 Screen::Selecting(row) => row,
                 _ => None,
             },
+            None,
         )?;
         if let Some(sound) = &mut self.sound {
             sound.resume_audio(&self.game.catalog, machine.bgm, view.effects)?;

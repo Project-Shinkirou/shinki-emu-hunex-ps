@@ -1,4 +1,5 @@
 //! ULJM-05889 startup, title prompt and clean-profile menu.
+use crate::render::gpu::{Asset, Gpu};
 use crate::{Catalog, allpac::AllpacArchive, images, invalid};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::gim::Surface;
@@ -13,6 +14,8 @@ const HEIGHT: usize = 270;
 const ROWS: [usize; 5] = [0, 1, 2, 4, 5];
 
 pub struct Title {
+    layers: Vec<(Surface, i32, i32)>,
+    prompt_start: usize,
     background: Vec<u8>,
     prompt: Vec<u8>,
     start: Surface,
@@ -42,27 +45,33 @@ impl Title {
             Ok(image)
         };
         // Native 480x272 textures lose one scanline at each edge in the host frame.
-        let mut background = bg.pixels;
+        let mut background = bg.pixels.clone();
+        let mut layers = vec![(bg, 0, -1)];
         background.copy_within(WIDTH * 4..(HEIGHT + 1) * WIDTH * 4, 0);
         background.truncate(WIDTH * HEIGHT * 4);
         let mut overlay = |image: Surface, x| {
             for y in 0..HEIGHT {
                 blend(&mut background, x, y, &image, 0, y + 1, image.width);
             }
+            layers.push((image, x as i32, -1));
         };
         overlay(part(12, 104, 272)?, 376);
         for i in 0..5 {
             overlay(part(7 + i, 8, 272)?, 448 + 6 * i);
         }
         overlay(part(6, 480, 272)?, 0);
+        let prompt_start = layers.len();
         let mut prompt = background.clone();
         for (index, w, h, x, y) in [(1, 304, 107, -17, 168), (3, 256, 28, 231, -5)] {
             let image = part(index, w, h)?;
             roukaku_legacy_media::composite::Raster::new(&image.pixels, w, h)
                 .ok_or_else(|| invalid("invalid title artwork"))?
                 .modulated_region(&mut prompt, WIDTH, (x, y), [0, 0, w, h], [255; 4]);
+            layers.push((image, x, y));
         }
         Ok(Self {
+            layers,
+            prompt_start,
             background,
             prompt,
             start: part(2, 144, 22)?,
@@ -71,9 +80,26 @@ impl Title {
         })
     }
 
-    pub fn standby(&self, tick: u32) -> io::Result<Vec<u8>> {
-        let mut frame = self.prompt.clone();
+    fn layers(&self, target: &mut Gpu, prompt: bool) -> io::Result<()> {
+        let count = if prompt {
+            self.layers.len()
+        } else {
+            self.prompt_start
+        };
+        for (i, (surface, x, y)) in self.layers[..count].iter().enumerate() {
+            target.image(Asset::Title(i), surface, *x, *y, 255)?;
+        }
+        Ok(())
+    }
+
+    pub fn standby(&self, tick: u32, gpu: Option<&mut Gpu>) -> io::Result<Vec<u8>> {
         let alpha = (tick % 120).abs_diff(60) * 255 / 60;
+        if let Some(target) = gpu {
+            self.layers(target, true)?;
+            target.image(Asset::TitleStart, &self.start, 333, 120, alpha as u8)?;
+            return Ok(Vec::new());
+        }
+        let mut frame = self.prompt.clone();
         roukaku_legacy_media::composite::Raster::new(&self.start.pixels, 144, 22)
             .ok_or_else(|| invalid("invalid start prompt"))?
             .modulated_region(
@@ -114,9 +140,30 @@ impl Title {
         Ok(image.pixels)
     }
 
-    pub fn draw(&self, selected: usize) -> io::Result<Vec<u8>> {
+    pub fn draw(&self, selected: usize, gpu: Option<&mut Gpu>) -> io::Result<Vec<u8>> {
         if selected >= ROWS.len() {
             return Err(invalid("title selection outside menu"));
+        }
+        if let Some(target) = gpu {
+            self.layers(target, false)?;
+            for (i, row) in ROWS.into_iter().enumerate() {
+                let u = if selected == i { 0 } else { 216 };
+                target.sprite(
+                    Asset::TitleMenu,
+                    &self.menu,
+                    [u, row as i32 * 48, 199, 48],
+                    [281 * 16, (11 + i as i32 * 33) * 16, 199 * 16, 48 * 16],
+                    [255; 4],
+                )?;
+            }
+            target.sprite(
+                Asset::TitleCursor,
+                &self.cursor,
+                [0, 0, 20, 28],
+                [464 * 16, (42 + selected as i32 * 33) * 16, 16 * 16, 17 * 16],
+                [255; 4],
+            )?;
+            return Ok(Vec::new());
         }
         let mut frame = self.background.clone();
         for (i, row) in ROWS.into_iter().enumerate() {

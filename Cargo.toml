@@ -30,6 +30,11 @@ shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit
 shinki-emu-formats = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
 knife-core = { git = "https://github.com/WorkingWarrior/knife.git", rev = "429d1828f9447af17366155bddc492f5a080af73" }
 roukaku-legacy-media = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
+roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", default-features = false, features = ["image", "gpu-render"] }
+roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55" }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
 shinki-emu-playback = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }

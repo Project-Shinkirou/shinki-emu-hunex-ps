@@ -1,4 +1,5 @@
 //! ULJM-05889 EVCL (action 9, 0x5d56c..0x5df38).
+use crate::render::gpu::{Asset, Gpu};
 use crate::{Catalog, allpac::AllpacArchive, images, invalid};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::{composite::Raster, gim::Surface};
@@ -101,19 +102,32 @@ impl Calendar {
         false
     }
 
-    pub fn draw(&self) -> io::Result<Vec<u8>> {
-        let mut pixels = vec![255; WIDTH * HEIGHT * 4];
+    pub fn draw(&self, mut gpu: Option<&mut Gpu>) -> io::Result<Vec<u8>> {
+        let mut pixels = if gpu.is_some() {
+            Vec::new()
+        } else {
+            vec![255; WIDTH * HEIGHT * 4]
+        };
         let opacity = 1.0 - self.fade;
         if opacity > 0.0 {
             // Crop one scanline at each edge of the native 480x272 viewport.
-            raster(&self.background)?.modulated_region(
-                &mut pixels,
-                WIDTH,
-                (0, -65),
-                [0, 0, 380, 240],
-                [255, 255, 255, (opacity * 255.0) as u8],
-            );
-            let atlas = raster(&self.atlas)?;
+            if let Some(target) = gpu.as_deref_mut() {
+                target.image(
+                    Asset::Calendar,
+                    &self.background,
+                    0,
+                    -65,
+                    (opacity * 255.) as u8,
+                )?;
+            } else {
+                raster(&self.background)?.modulated_region(
+                    &mut pixels,
+                    WIDTH,
+                    (0, -65),
+                    [0, 0, 380, 240],
+                    [255, 255, 255, (opacity * 255.0) as u8],
+                );
+            }
             for (i, (x, y)) in POSITIONS.into_iter().enumerate() {
                 let p = self.progress[i];
                 let (value, displacement) = if p < 0.5 {
@@ -131,9 +145,11 @@ impl Calendar {
                     (32 * i32::from(value), 0, 32, 64)
                 };
                 let alpha = opacity * (2.0 * p - 1.0).abs();
-                atlas.sprite(
+                crate::render::sprite(
                     &mut pixels,
-                    WIDTH,
+                    gpu.as_deref_mut(),
+                    Asset::CalendarAtlas,
+                    &self.atlas,
                     [u, v, w, h],
                     [
                         x * 16,
@@ -142,8 +158,12 @@ impl Calendar {
                         h * 16,
                     ],
                     [255, 255, 255, (alpha * 255.0) as u8],
-                );
+                )?;
             }
+        }
+        if let Some(target) = gpu {
+            target.image(Asset::CalendarFrame, &self.frame, 0, -1, 255)?;
+            return Ok(Vec::new());
         }
         raster(&self.frame)?.modulated_region(
             &mut pixels,

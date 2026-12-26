@@ -734,7 +734,10 @@ impl<'a> Player<'a> {
             || self.view.stage.busy();
         Ok(())
     }
-    pub fn draw(&mut self) -> io::Result<Vec<u8>> {
+    pub fn draw(&mut self, gpu: Option<&mut crate::render::gpu::Gpu>) -> io::Result<Vec<u8>> {
+        let gpu = gpu.filter(|_| {
+            !self.menu_active() && self.view.shake.is_none() && self.view.fade.is_none()
+        });
         let v = &self.view;
         let mut pixels =
             if let Some(frame) = self.movie.as_ref().and_then(crate::movie::Movie::frame) {
@@ -744,11 +747,11 @@ impl<'a> Player<'a> {
             } else if matches!(v.screen, Screen::Logo | Screen::Demo) {
                 [0, 0, 0, 255].repeat(480 * 270)
             } else if let Screen::Standby(tick) = v.screen {
-                self.title.standby(tick)?
+                self.title.standby(tick, gpu)?
             } else if let Some(calendar) = &self.calendar {
-                calendar.draw()?
+                calendar.draw(gpu)?
             } else if v.screen == Screen::Title {
-                self.title.draw(v.selected)?
+                self.title.draw(v.selected, gpu)?
             } else {
                 self.renderer.set_animation_tick(v.cell);
                 self.renderer.draw(
@@ -764,6 +767,7 @@ impl<'a> Player<'a> {
                         Screen::Selecting(row) => row,
                         _ => None,
                     },
+                    gpu,
                 )?
             };
         if let Some((direction, amplitude, left)) = v.shake {

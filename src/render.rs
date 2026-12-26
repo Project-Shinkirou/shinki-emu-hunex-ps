@@ -8,6 +8,8 @@ use crate::{
     layers::{Layer, Stage},
     parts, table,
 };
+pub(crate) mod gpu;
+use gpu::{Asset, Gpu};
 use knife_core::format::mzp::Mzp;
 use roukaku_legacy_media::{composite::Raster, gim::Surface};
 use std::{io, path::Path};
@@ -123,12 +125,30 @@ impl Renderer {
         colors: &[(usize, [u8; 3])],
         choices: &[Vec<u8>],
         selected: Option<usize>,
+        mut gpu: Option<&mut Gpu>,
     ) -> io::Result<Vec<u8>> {
         if self.art.is_none() {
             self.art = Some(Artwork::load(catalog, archive)?);
         }
         let art = self.art.as_ref().unwrap();
-        if self.scene.as_ref().is_none_or(|s| {
+        if let Some(target) = gpu.as_deref_mut() {
+            compose(
+                catalog,
+                archive,
+                background,
+                stage,
+                self.cell,
+                &mut self.textures,
+                Some(target),
+            )?;
+            target.sprite(
+                Asset::Frame,
+                &art.frame,
+                [0, 0, 480, 272],
+                [0, -16, 480 * 16, 272 * 16],
+                WHITE,
+            )?;
+        } else if self.scene.as_ref().is_none_or(|s| {
             s.background != background
                 || s.layers != stage.layers
                 || s.scroll != stage.scroll
@@ -141,6 +161,7 @@ impl Renderer {
                 stage,
                 self.cell,
                 &mut self.textures,
+                None,
             )?;
             // The native PSP textures are 272 rows high; the host sees the middle 270.
             raster(&art.frame)?.modulated_region(
@@ -158,15 +179,20 @@ impl Renderer {
                 pixels,
             });
         }
-        let mut pixels = self.scene.as_ref().unwrap().pixels.clone();
+        let mut pixels = if gpu.is_some() {
+            Vec::new()
+        } else {
+            self.scene.as_ref().unwrap().pixels.clone()
+        };
         let mut canvas = Canvas {
+            gpu,
             pixels: &mut pixels,
             font: &self.font,
         };
         if !text.is_empty() || !speaker.is_empty() {
-            canvas.overlay(&art.window, 0, 147, 128)?;
+            canvas.overlay(Asset::Window, &art.window, 0, 147, 128)?;
             if !speaker.is_empty() {
-                canvas.overlay(&art.name, 0, 154, 128)?;
+                canvas.overlay(Asset::Name, &art.name, 0, 154, 128)?;
                 canvas.line(speaker, Metrics::NAME, Some(32.0), 163, 0, &[])?;
             }
             let mut y = 199;
@@ -199,13 +225,15 @@ impl Renderer {
                 colors,
             )?;
             if choices.is_empty() {
-                raster(&art.cursor)?.sprite(
+                sprite(
                     canvas.pixels,
-                    WIDTH,
+                    canvas.gpu.as_deref_mut(),
+                    Asset::Cursor,
+                    &art.cursor,
                     [0, 0, 32, 32],
                     [445 * 16, 242 * 16, 24 * 16, 24 * 16],
                     WHITE,
-                );
+                )?;
             }
         }
         if !choices.is_empty() {
@@ -216,13 +244,15 @@ impl Renderer {
             for (i, choice) in choices.iter().enumerate() {
                 let y = top + i as i32 * step;
                 let plate = &art.choices[usize::from(selected == Some(i))];
-                raster(plate)?.sprite(
+                sprite(
                     canvas.pixels,
-                    WIDTH,
+                    canvas.gpu.as_deref_mut(),
+                    Asset::Choice(selected == Some(i)),
+                    plate,
                     [0, 0, 448, 40],
                     [16 * 16, y * 16, 448 * 16, step * 16],
                     WHITE,
-                );
+                )?;
                 let metrics = Metrics {
                     scale_x: 0.94,
                     scale_y: 0.8,
@@ -242,6 +272,7 @@ fn compose(
     stage: &Stage,
     cell: usize,
     textures: &mut Textures,
+    mut gpu: Option<&mut Gpu>,
 ) -> io::Result<Vec<u8>> {
     // Motion invalidates the composite every frame, not the decoded MZPs.
     let mut images = None;
@@ -256,7 +287,11 @@ fn compose(
         textures.background = Some((background, index.background(archive, background)?));
         images = Some(index);
     }
-    let mut pixels = vec![255; WIDTH * HEIGHT * 4];
+    let mut pixels = if gpu.is_some() {
+        Vec::new()
+    } else {
+        vec![255; WIDTH * HEIGHT * 4]
+    };
     if let Some((_, bg)) = &textures.background {
         let width = bg.width.min(480);
         let height = width * 3 / 4;
@@ -264,9 +299,11 @@ fn compose(
             return Err(invalid("invalid story background extent"));
         }
         let [sx, sy] = stage.scroll;
-        raster(bg)?.sprite(
+        sprite(
             &mut pixels,
-            WIDTH,
+            gpu.as_deref_mut(),
+            Asset::Background(background),
+            bg,
             [0, 0, bg.width as i32, bg.height as i32],
             [
                 60 * 16 + i32::from(sx) * 9,
@@ -275,7 +312,7 @@ fn compose(
                 bg.height as i32 * 272 * 16 / height as i32,
             ],
             WHITE,
-        );
+        )?;
     }
     for (layer, cached) in stage.layers.iter().zip(&mut textures.stands) {
         let Some(member) = layer.member else {
@@ -308,16 +345,17 @@ fn compose(
                 if (fg.width, fg.height) != (416, 896) {
                     return Err(invalid("invalid prologue animation atlas"));
                 }
-                let image = raster(fg)?;
                 for (row, dx, dy, opacity) in animation::captions(cell) {
                     let alpha = (u16::from(opacity) * u16::from(layer.alpha) / 255) as u8;
-                    image.sprite(
+                    sprite(
                         &mut pixels,
-                        WIDTH,
+                        gpu.as_deref_mut(),
+                        Asset::Stand(member, false),
+                        fg,
                         [0, row * 64, 416, 64],
                         [x + dx, y + dy, 416 * 12, 64 * 272 * 16 / 360],
                         [255, 255, 255, alpha],
-                    );
+                    )?;
                 }
             }
             Some(Track::Sequence) => {
@@ -325,24 +363,28 @@ fn compose(
                     return Err(invalid("invalid character animation atlas"));
                 }
                 let row = animation::sequence_row(cell);
-                raster(fg)?.sprite(
+                sprite(
                     &mut pixels,
-                    WIDTH,
+                    gpu.as_deref_mut(),
+                    Asset::Stand(member, false),
+                    fg,
                     [0, row * 448, 480, 448],
                     [x, y, 480 * 12, 448 * 272 * 16 / 360],
                     tint,
-                );
+                )?;
             }
             None => {
                 for part in stand.body.iter().chain(std::iter::once(fg)) {
                     let (w, h) = (part.width as i32, part.height as i32);
-                    raster(part)?.sprite(
+                    sprite(
                         &mut pixels,
-                        WIDTH,
+                        gpu.as_deref_mut(),
+                        Asset::Stand(member, !std::ptr::eq(part, fg)),
+                        part,
                         [0, 0, w, h],
                         [x, y, w * 12, h * 272 * 16 / 360],
                         tint,
-                    );
+                    )?;
                 }
             }
         }
@@ -350,13 +392,48 @@ fn compose(
     Ok(pixels)
 }
 
+pub(crate) fn sprite(
+    pixels: &mut [u8],
+    gpu: Option<&mut Gpu>,
+    key: Asset,
+    source: &Surface,
+    crop: [i32; 4],
+    dest: [i32; 4],
+    tint: [u8; 4],
+) -> io::Result<()> {
+    if let Some(gpu) = gpu {
+        gpu.sprite(key, source, crop, dest, tint)
+    } else {
+        raster(source)?.sprite(pixels, WIDTH, crop, dest, tint);
+        Ok(())
+    }
+}
+
 struct Canvas<'a> {
+    gpu: Option<&'a mut Gpu>,
     pixels: &'a mut [u8],
     font: &'a [Surface],
 }
 
 impl Canvas<'_> {
-    fn overlay(&mut self, surface: &Surface, x: i32, y: i32, opacity: u8) -> io::Result<()> {
+    fn overlay(
+        &mut self,
+        key: Asset,
+        surface: &Surface,
+        x: i32,
+        y: i32,
+        opacity: u8,
+    ) -> io::Result<()> {
+        if let Some(gpu) = self.gpu.as_deref_mut() {
+            let (w, h) = (surface.width as i32, surface.height as i32);
+            return gpu.sprite(
+                key,
+                surface,
+                [0, 0, w, h],
+                [x * 16, y * 16, w * 16, h * 16],
+                [255, 255, 255, opacity],
+            );
+        }
         raster(surface)?.modulated_region(
             self.pixels,
             WIDTH,
@@ -395,9 +472,11 @@ impl Canvas<'_> {
                 .get(g.page)
                 .ok_or_else(|| invalid("missing font page"))?;
             g.row(self.font, Glyph::HEIGHT - 1)?;
-            raster(page)?.sprite(
+            sprite(
                 self.pixels,
-                WIDTH,
+                self.gpu.as_deref_mut(),
+                Asset::Glyph(g.page, [tint[0], tint[1], tint[2]]),
+                page,
                 [g.u as i32, g.v as i32, g.width as i32, Glyph::HEIGHT as i32],
                 [
                     ((x + pen * scale) * 16.0).round() as i32,
@@ -406,7 +485,7 @@ impl Canvas<'_> {
                     (Glyph::HEIGHT as f32 * metrics.scale_y * 12.0).round() as i32,
                 ],
                 tint,
-            );
+            )?;
             Ok(())
         })?;
         Ok(())

@@ -91,14 +91,36 @@ fn descriptor() -> abi::Descriptor {
                 .unwrap_or(env!("CARGO_PKG_VERSION"))
                 .as_bytes(),
         ),
+        #[cfg(target_arch = "wasm32")]
         behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1)),
+        #[cfg(not(target_arch = "wasm32"))]
+        behavior: Some(abi::behaviors!(
+            abi::CAP_CPU_SURFACE => 1,
+            abi::CAP_RENDER_EXTENT => 1,
+            abi::GPU_SCENE_SERVICE => 1,
+            abi::ASSET_UPSCALE_SERVICE => 1,
+        )),
         formats: &FORMAT,
         format_count: 1,
         configuration: CONFIG_FIELDS.0.as_ptr(),
         configuration_count: CONFIG_FIELDS.0.len(),
         display_name: abi::Bytes::from_static(b"Shinki HuneX PS"),
         family_name: abi::Bytes::from_static(b"HuneX PS"),
+        #[cfg(target_arch = "wasm32")]
         render: abi::RenderExtentSupport::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        render: abi::RenderExtentSupport {
+            min: abi::Extent {
+                width: 480,
+                height: 270,
+            },
+            max: abi::Extent {
+                width: 4096,
+                height: 4096,
+            },
+            flags: abi::RENDER_PRESERVE_ASPECT,
+            ..Default::default()
+        },
     }
 }
 
@@ -257,7 +279,10 @@ unsafe extern "C" fn open(
             || !request.host.header.accepts::<abi::HostServices>()
             || request.host.cancellation.is_cancelled.is_none()
             || request.session_epoch == 0
-            || request.render_extent != abi::Extent::default()
+            || descriptor()
+                .render
+                .validate_request(!cfg!(target_arch="wasm32"), request.render_extent)
+                .is_err()
         {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
@@ -277,11 +302,21 @@ unsafe extern "C" fn open(
         session::check_cancelled(&services)?;
         let game = load_game(path, key_file.as_deref(), || services.is_cancelled())?;
         session::check_cancelled(&services)?;
-        let surface = session::surface();
+        #[cfg(target_arch = "wasm32")]
+        let gpu: Option<()> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu = unsafe { shinki_emu_sdk::gpu_scene::GpuSceneHost::from_request(request) }
+            .map_err(invalid)?;
+        let mut surface = session::surface();
+        if gpu.is_some() && request.render_extent != abi::Extent::default() {
+            surface.raster = request.render_extent;
+            surface.stride = u64::from(surface.raster.width) * 4;
+        }
         let audio = unsafe { HostAudioSink::from_request(request) }
             .map_err(invalid)?
             .map(Arc::new);
-        let session = Session::start(services, game, surface, audio)?;
+        let session = Session::start(services, game, surface, audio, gpu)?;
+        let surface = session.surface();
         if let Err(cause) = session.check_cancelled() {
             session.stop()?;
             return Err(cause);
@@ -337,7 +372,8 @@ unsafe extern "C" fn input(
                     if !event.x.is_finite() || !event.y.is_finite() {
                         return Err(invalid(abi::INVALID_ARGUMENT));
                     }
-                    Command::Move(event.x as i32, event.y as i32)
+                    let (x, y) = logical_point(session.surface().raster, event.x, event.y);
+                    Command::Move(x, y)
                 }
                 abi::INPUT_POINTER_CANCEL => Command::CancelPointer,
                 abi::INPUT_POINTER_BUTTON => {
@@ -545,4 +581,49 @@ fn negotiated_marker_headers_and_rejection() {
         );
         assert!(ptr.is_null());
     }
+}
+
+fn logical_point(raster: abi::Extent, x: f64, y: f64) -> (i32, i32) {
+    use roukaku_media_core::Extent2D;
+    let point = [x as f32, y as f32];
+    let Ok(canvas) = shinki_emu_sdk::StageCanvas::new(
+        Extent2D::new(480, 270),
+        Extent2D::new(raster.width, raster.height),
+    ) else {
+        return (-1, -1);
+    };
+    if canvas.contains_raster_point(point)
+        && let Ok([x, y]) = canvas.raster_to_logical_point(point)
+    {
+        (x.floor() as i32, y.floor() as i32)
+    } else {
+        (-1, -1)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hosted_pointer_uses_the_displayed_raster() {
+    let uhd = abi::Extent {
+        width: 3840,
+        height: 2160,
+    };
+    assert_eq!(logical_point(uhd, 1920., 1080.), (240, 135));
+    assert_eq!(logical_point(uhd, -0.5, 80.), (-1, -1));
+    let square = abi::Extent {
+        width: 960,
+        height: 960,
+    };
+    assert_eq!(logical_point(square, 100., 40.), (-1, -1));
+    assert_eq!(logical_point(square, 480., 480.), (240, 135));
+    let d = descriptor();
+    unsafe { d.validate() }.unwrap();
+    for name in [
+        abi::GPU_SCENE_SERVICE,
+        abi::CAP_RENDER_EXTENT,
+        abi::ASSET_UPSCALE_SERVICE,
+    ] {
+        assert!(unsafe { d.supports(name, 1) }.unwrap());
+    }
+    d.render.validate_request(true, uhd).unwrap();
 }
