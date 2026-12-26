@@ -6,6 +6,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target = std::env::var("TARGET")?;
     println!("cargo:rustc-check-cfg=cfg(portable_media)");
     if target.ends_with("-android")
+        || target == "wasm32-unknown-emscripten"
         || target.ends_with("-ios")
         || target.ends_with("-ohos")
         || cfg!(feature = "portable-media")
