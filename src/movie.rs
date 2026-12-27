@@ -238,6 +238,12 @@ impl Movie {
         })
     }
 
+    /// The decoder may retain the same picture across several 60 Hz ticks.
+    pub fn frame_number(&self) -> Option<u64> {
+        let playing = self.playing.as_ref()?;
+        playing.frame.as_ref().map(|_| playing.next)
+    }
+
     pub fn frame(&self) -> Option<&[u8]> {
         self.playing.as_ref()?.frame.as_deref()
     }

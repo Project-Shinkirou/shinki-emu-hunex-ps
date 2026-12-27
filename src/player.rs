@@ -370,8 +370,10 @@ impl<'a> Player<'a> {
     }
     pub fn tick(&mut self, pad: &Pad) -> io::Result<()> {
         if let Some(movie) = &mut self.movie {
+            let previous = movie.frame_number();
             if !movie.tick(std::mem::take(&mut self.movie_input))? {
-                self.dirty = movie.frame().is_some();
+                // A pacing deadline can delay a fresh picture past this tick.
+                self.dirty = movie_needs_draw(previous, movie.frame_number(), self.dirty);
                 return Ok(());
             }
             self.movie = None;
@@ -872,4 +874,17 @@ fn first_direction_focuses_an_edge_before_wrapping() {
         assert_eq!(next_row(Some(0), n, true), n - 1);
         assert_eq!(next_row(Some(n - 1), n, false), 0);
     }
+}
+
+fn movie_needs_draw(previous: Option<u64>, current: Option<u64>, pending: bool) -> bool {
+    current.is_some() && (pending || previous != current)
+}
+
+#[test]
+fn movie_only_republishes_after_decode_or_while_pending() {
+    assert!(!movie_needs_draw(None, None, true));
+    assert!(movie_needs_draw(None, Some(1), false));
+    assert!(!movie_needs_draw(Some(1), Some(1), false));
+    assert!(movie_needs_draw(Some(1), Some(1), true));
+    assert!(movie_needs_draw(Some(1), Some(3), false));
 }
