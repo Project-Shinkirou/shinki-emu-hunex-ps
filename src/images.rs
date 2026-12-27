@@ -198,8 +198,11 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
     // The character bank also contains vertically stacked animation cells.
     if !(1..=1024).contains(&width)
         || !(1..=1440).contains(&height)
-        || !(1..=256).contains(&tw)
-        || !(1..=256).contains(&th)
+        // DISP_PARTS uses 1024x16 and 16x512 strips. Keep the original
+        // per-tile pixel budget even when one dimension exceeds 256.
+        || !(1..=1024).contains(&tw)
+        || !(1..=1024).contains(&th)
+        || tw * th > 256 * 256
         || width.div_ceil(tw) != cols
         || height.div_ceil(th) != rows
         || m.len() != 1 + cols * rows
@@ -207,22 +210,30 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
         return Err(invalid("invalid image tile geometry"));
     }
     let mut colors = [0u8; 1024];
-    let (flags, size) = match (word(12), word(14)) {
-        (1, kind @ (1 | 17 | 145)) => {
+    let mode = word(12);
+    let kind = word(14);
+    let packed = matches!(kind, 0 | 16);
+    let (flags, size) = match (mode, kind) {
+        (1, 0 | 16 | 1 | 17 | 145) => {
+            if packed && !tw.is_multiple_of(2) {
+                return Err(invalid("odd packed tile width"));
+            }
+            let len = if packed { 64 } else { 1024 };
             let palette = h
-                .get(16..1040)
+                .get(16..16 + len)
                 .ok_or_else(|| invalid("short image palette"))?;
-            for (i, rgba) in colors.chunks_exact_mut(4).enumerate() {
-                // ACURSOR02 uses a linear CLUT; types 17 and 145 swap bits 3 and 4.
-                let index = if kind == 1 {
-                    i
-                } else {
+            for (i, rgba) in colors[..len].chunks_exact_mut(4).enumerate() {
+                // Both 16-color kinds and ACURSOR02 use linear palettes.
+                let index = if matches!(kind, 17 | 145) {
                     (i & 0xe7) | ((i & 8) << 1) | ((i & 16) >> 1)
+                } else {
+                    i
                 };
                 rgba.copy_from_slice(&palette[index * 4..index * 4 + 4]);
                 rgba[3] = rgba[3].saturating_mul(2);
             }
-            (&h[1040..], tw * th)
+            let stride = if packed { tw / 2 } else { tw };
+            (&h[16 + len..], stride * th)
         }
         (3, 1) => (&h[16..], 32 + tw * th + 1024),
         _ => return Err(invalid("unsupported ALLPAC image format")),
@@ -243,7 +254,7 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
         if tile.len() != size {
             return Err(invalid("short image tile"));
         }
-        let (indices, palette) = if size == tw * th {
+        let (indices, palette) = if mode == 1 {
             (tile.as_slice(), colors.as_slice())
         } else {
             let field =
@@ -262,8 +273,16 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
                 .chunks_exact_mut(4)
                 .enumerate()
             {
+                let pos = row * tw + col;
+                if packed {
+                    // The left pixel occupies the low nibble.
+                    let index = (indices[pos / 2] >> (4 * (pos % 2))) & 15;
+                    let start = usize::from(index) * 4;
+                    rgba.copy_from_slice(&palette[start..start + 4]);
+                    continue;
+                }
                 rgba.copy_from_slice(
-                    indexed(indices, row * tw + col, palette)
+                    indexed(indices, pos, palette)
                         .map_err(|_| invalid("bad image palette index"))?,
                 );
             }
@@ -274,4 +293,54 @@ pub fn decode(data: &[u8]) -> io::Result<Surface> {
         height,
         pixels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+
+    #[test]
+    fn wide_strip_keeps_tile_budget() {
+        let mut data = b"mrgd00\x02\0".to_vec();
+        for word in [0u16, 0, 1, 81, 0, 88, 1, 10, 640, 16, 1024, 16, 1, 1, 1, 0] {
+            data.extend(word.to_le_bytes());
+        }
+        data.resize(112, 0);
+        data.extend(b"MZX0\0\x20\0\0\0\0");
+        let strip = decode(&data).unwrap();
+        assert_eq!((strip.width, strip.height), (640, 16));
+        data[30..32].copy_from_slice(&128u16.to_le_bytes());
+        data[116..120].copy_from_slice(&65536u32.to_le_bytes());
+        assert!(decode(&data).is_err());
+    }
+
+    #[test]
+    fn packed_palette_and_clipped_tile() {
+        // Two MZP members: 81-byte header and one literal MZX word.
+        let mut data = b"mrgd00\x02\0\0\0\0\0\x01\0\x51\0\0\0\x58\0\x01\0\x0b\0".to_vec();
+        for field in [3u16, 1, 4, 1, 1, 1, 1, 0] {
+            data.extend(field.to_le_bytes());
+        }
+        for i in 0..16u8 {
+            data.extend([i, 2, 3, i * 10]);
+        }
+        data.push(1);
+        data.resize(112, 0);
+        data.extend(b"MZX0\x02\0\0\0\x03\xf1\xa0");
+        for kind in [0, 16] {
+            data[38] = kind;
+            let s = decode(&data).unwrap();
+            assert_eq!(s.pixels, [1, 2, 3, 20, 15, 2, 3, 255, 0, 2, 3, 0]);
+        }
+        for end in 0..data.len() {
+            assert!(decode(&data[..end]).is_err());
+        }
+        for (offset, value) in [(28, 3), (38, 2), (104, 2), (116, 4), (14, 79)] {
+            let mut bad = data.clone();
+            bad[offset] = value;
+            assert!(decode(&bad).is_err());
+        }
+        data[104] = 0;
+        assert_eq!(decode(&data).unwrap().pixels, [0; 12]);
+    }
 }
