@@ -88,20 +88,26 @@ fn image(m: &Mzp) -> io::Result<Surface> {
     })
 }
 #[cfg(test)]
+pub(crate) fn single_tile() -> Vec<u8> {
+    // 16 x 8, sixteen colors. One literal pair followed by 31 repeated pairs.
+    let mut d = b"mrgd00\x02\0".to_vec();
+    for x in [0u16, 0, 1, 81, 0, 88, 1, 12, 16, 8, 16, 8, 1, 1, 1, 0] {
+        d.extend(x.to_le_bytes());
+    }
+    for i in 0..16 {
+        d.extend([i, 0, 0, 127]);
+    }
+    d.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+    d.extend(b"MZX0\x40\0\0\0\x03\x21\x21\x78");
+    d
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn single_tile_and_truncation() {
-        // 16 x 8, sixteen colors. One literal pair followed by 31 repeated pairs.
-        let mut d = b"mrgd00\x02\0".to_vec();
-        for x in [0u16, 0, 1, 81, 0, 88, 1, 12, 16, 8, 16, 8, 1, 1, 1, 0] {
-            d.extend(x.to_le_bytes());
-        }
-        for i in 0..16 {
-            d.extend([i, 0, 0, 127]);
-        }
-        d.extend([1, 0, 0, 0, 0, 0, 0, 0]);
-        d.extend(b"MZX0\x40\0\0\0\x03\x21\x21\x78");
+        let mut d = super::single_tile();
         let v = parts(&d).unwrap();
         assert_eq!(&v[0].pixels[..8], &[1, 0, 0, 127, 2, 0, 0, 127]);
         for end in 0..d.len() {

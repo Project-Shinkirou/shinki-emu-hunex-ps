@@ -133,7 +133,7 @@ static API: abi::CoreApi = abi::CoreApi {
     state: Some(state),
     cancel: Some(cancel),
     close: Some(close),
-    extension: Some(extension),
+    extension: Some(shinki_emu_sdk::vfs_extension!(crate::vfs::mount, extension, mount_tree)),
 };
 
 /// Query entry for a statically linked host.
@@ -551,6 +551,8 @@ unsafe extern "C" fn resolve_v1(
 
 #[test]
 fn negotiated_marker_headers_and_rejection() {
+    assert!(unsafe { API.table::<abi::VfsV1>(abi::VFS_EXTENSION, abi::VfsV1::HEADER) }
+        .unwrap().unwrap().valid());
     let mut ptr = ptr::null();
     unsafe {
         assert_eq!(
@@ -626,4 +628,17 @@ fn hosted_pointer_uses_the_displayed_raster() {
         assert!(unsafe { d.supports(name, 1) }.unwrap());
     }
     d.render.validate_request(true, uhd).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_browser(root: &Path) -> shinki_emu_sdk::vfs::Browser {
+    // SAFETY: these static core callbacks are resident for the full test.
+    let table = unsafe { API.table::<abi::VfsV1>(abi::VFS_EXTENSION, abi::VfsV1::HEADER) }
+        .unwrap().unwrap();
+    unsafe { shinki_emu_sdk::vfs::Browser::open(table, root) }.unwrap()
+}
+
+fn mount_tree(tree: abi::FileTreeV1) -> io::Result<Box<dyn shinki_emu_sdk::vfs::ReadOnlyVfs>> {
+    // SAFETY: the VFS host retains the tree until the session closes.
+    crate::vfs::mount_tree(unsafe { shinki_emu_sdk::vfs::FileTreeVfs::new(tree)? })
 }

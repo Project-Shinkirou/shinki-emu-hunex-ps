@@ -15,7 +15,7 @@ dynamic-plugin-export = []
 portable-media = []
 
 [build-dependencies]
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -25,19 +25,19 @@ rust_h264 = "=0.6.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 kira = { version = "=0.12.5", default-features = false }
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false, features = ["runtime", "storage"] }
-shinki-emu-formats = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false, features = ["runtime", "storage", "vfs"] }
+shinki-emu-formats = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
 knife-core = { git = "https://github.com/WorkingWarrior/knife.git", rev = "429d1828f9447af17366155bddc492f5a080af73" }
 roukaku-legacy-media = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false, features = ["image", "gpu-render"] }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false, features = ["image", "gpu-render"] }
 roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 
 [target.'cfg(any(windows, target_os = "linux", target_os = "macos"))'.dependencies]
-shinki-emu-playback = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
+shinki-emu-playback = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
 
 [dev-dependencies]
 tempfile = "3"

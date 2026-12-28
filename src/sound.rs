@@ -336,7 +336,7 @@ fn tween(ms: i16) -> Tween {
 
 /// Playback accepts OMA, not WAVE. Replace the already-consumed RIFF metadata
 /// with an EA3 header in place; preserve every compressed packet unchanged.
-fn oma_stream(wave: &mut [u8], payload: usize) -> io::Result<(&[u8], usize, usize)> {
+pub(crate) fn oma_stream(wave: &mut [u8], payload: usize) -> io::Result<(&[u8], usize, usize)> {
     // Voice banks contain 280-byte mono and 376-byte mono/stereo packets.
     // BGM uses 744-byte stereo packets.
     if wave.len() < payload || !matches!(payload, 96 | 164) {

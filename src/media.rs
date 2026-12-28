@@ -13,12 +13,14 @@ use std::{
 
 #[derive(Clone, Copy)]
 pub enum Input {
+    #[cfg_attr(not(portable_media), allow(dead_code))]
     H264,
     Oma,
 }
 #[derive(Clone, Copy)]
 pub enum Output {
     Stereo16 { rate: u32 },
+    #[cfg_attr(not(portable_media), allow(dead_code))]
     Rgba { width: usize, height: usize },
 }
 

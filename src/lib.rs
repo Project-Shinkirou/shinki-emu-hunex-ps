@@ -5,8 +5,10 @@ pub use core::hunex_query;
 pub mod game;
 mod profile;
 const PORTABLE_MEDIA: bool = cfg!(portable_media);
+#[path = "media.rs"]
+mod preview_media;
 #[cfg(portable_media)]
-mod media;
+use preview_media as media;
 #[cfg(not(portable_media))]
 use shinki_emu_playback::ffmpeg as media;
 mod movie;
@@ -14,6 +16,7 @@ mod player;
 mod render;
 mod session;
 mod sound;
+mod vfs;
 
 pub mod allpac;
 pub mod banks;

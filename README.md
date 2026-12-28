@@ -4,6 +4,10 @@
 
 ShinkiEMU ABI v4 原生 PSP 核心。静态审计通过，六条代表路线已在不同开发构建中走到片尾并返回标题。此评级不代表完整验收。支持直接读取原版加密 `ALLPAC.MRG`（配合用户本地 `key.toml` 与 `spcode.dat` / `allpac.cpk` 按需内存解密并校验 HMAC-SHA1）以及明文 `ALLPAC.MRG`；仓库不内置任何商业游戏素材、密钥或 S-box 数据。
 
+**只读资源浏览** 支持 `shinki.emu.vfs` v1。浏览会话以游戏根目录或宿主授权的文件树打开 `parts.mrg`、`voice.mrg`、`voice2.mrg`、`bgm.afs`、`vse.afs` 和 `se.acx`，提供按范围读取、部件 PNG 与声音 PCM WAV 转换。多图部件按原顺序纵向排列。浏览器不启动游戏、不打开音频设备、不使用外部 FFmpeg，也不挂载 ALLPAC。
+
+运行 `cargo test --locked --lib vfs::tests` 可检查合成样本。将 `SHINKI_TEST_HUNEX_ROOT` 指向本地游戏目录并追加 `-- --include-ignored --nocapture` 可抽查真实资源银行。
+
 **独立存档（源码版）**：剧情中按 `A` 打开菜单，选择保存或读取。上下选槽，左右翻页，按 `X` 打开确认框，左右切换 YES/NO，`Z` 取消。也可从标题的「つづきから」读档。普通页和 Quick 页支持手动保存，Auto 页保留最近八个脚本自动存档点，只能读取。
 
 存档位于 `.shinki/hunex-ps/<游戏 ID>/memory-<脚本指纹>.bin`。游戏 ID 优先使用光盘 `PARAM.SFO` 的 `DISC_ID`，缺失时使用 `HXPS-` 加脚本指纹。首次保存时导入匹配的旧 `.hxs`，不改写旧文件。请备份整个目录。
